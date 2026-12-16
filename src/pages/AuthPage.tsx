@@ -298,7 +298,7 @@ export function AuthPage({ initialMode }: { initialMode?: 'signin' | 'signup' } 
   }
 
   function ssoSignIn() {
-    return providerSignIn('oidc', (opts) => authClient.signIn.oauth2({ providerId: 'oidc', ...opts }))
+    return providerSignIn('oidc', (opts) => authClient.signIn.social({ provider: 'oidc', ...opts }))
   }
 
   function socialSignIn(provider: 'google' | 'microsoft' | 'apple') {
