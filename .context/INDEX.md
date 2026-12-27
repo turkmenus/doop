@@ -24,7 +24,6 @@ Everything else is read on demand: open every page your change could affect.
 - [Architecture overview](../docs/architecture/README.md) - How the system is built, with diagrams. Links
   [where is what stored](../docs/architecture/data-stores.md) and
   [the MCP server and its tools](../docs/architecture/mcp.md).
-- [MCP_ARCHITECTURE.md](../MCP_ARCHITECTURE.md) - Model Context Protocol (MCP) server architecture, tool ecosystem, and realtime streaming.
 
 ## Subfolders
 

@@ -9,8 +9,8 @@
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 
-const url = process.env.DOOP_URL || process.argv[2] || 'https://design.testedeli.online/mcp'
-const token = process.env.DOOP_TOKEN || process.argv[3] || 'dpk_85WBld2s_yXniYpf91Ueb9B82gpVldul'
+const url = process.env.DOOP_URL || process.argv[2] || 'http://localhost:4400/mcp'
+const token = process.env.DOOP_TOKEN || process.argv[3] || ''
 
 const headers = {
   Accept: 'application/json, text/event-stream',

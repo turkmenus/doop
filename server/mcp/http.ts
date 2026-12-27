@@ -64,12 +64,12 @@ export async function serveMcpRequest(
   res: Response,
   buildMcpServer: (owner?: string, ownerId?: string, clientName?: string) => McpServer,
 ) {
-  res.header('Access-Control-Allow-Origin', '*')
-  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-api-key')
-  res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-
-  if (req.method === 'OPTIONS') {
-    res.status(204).end()
+  if (req.method !== 'POST') {
+    res.status(405).json({
+      jsonrpc: '2.0',
+      error: { code: -32000, message: 'Method not allowed. This MCP endpoint is stateless; use POST.' },
+      id: null,
+    })
     return
   }
   /* Two ways in, one identity. An agent key (`Authorization: Bearer dpk_…`,
@@ -103,8 +103,8 @@ export async function serveMcpRequest(
      reopened — so gating discovery would strand every card ever rendered.
      The template is static and the resource list carries no user data, so
      those two (and ping) answer anonymously; tools stay behind the gate. */
-  const anonymous = !session?.userId && isAnonymousDiscovery(req.body)
-  if (!session?.userId && !anonymous) {
+  const anonymous = !session && isAnonymousDiscovery(req.body)
+  if (!session && !anonymous) {
     const origin = `${req.protocol}://${req.get('host')}`
     /* RFC 6750 §3.1: no error attribute when no token was presented; with a
        token that did not validate, invalid_token tells ChatGPT to re-link
@@ -121,19 +121,10 @@ export async function serveMcpRequest(
       .set('WWW-Authenticate', challenge)
       .json({
         jsonrpc: '2.0',
-        error: { code: -32001, message: 'Unauthorized: this MCP server requires OAuth or a Personal Access Token' },
+        error: { code: -32001, message: 'Unauthorized: this MCP server requires OAuth' },
         id: null,
         _meta: { 'mcp/www_authenticate': [challenge] },
       })
-    return
-  }
-
-  if (req.method !== 'POST' && req.method !== 'GET') {
-    res.status(405).json({
-      jsonrpc: '2.0',
-      error: { code: -32000, message: 'Method not allowed. Use GET or POST.' },
-      id: null,
-    })
     return
   }
   /* banning revokes browser sessions, but an already-issued MCP token keeps
@@ -152,7 +143,7 @@ export async function serveMcpRequest(
      person and client. Tool calls mark actual use,
      throttled because one design task is dozens of calls. */
   if (session?.userId) {
-    const msgs = Array.isArray(req.body) ? req.body : req.body ? [req.body] : []
+    const msgs = Array.isArray(req.body) ? req.body : [req.body]
     for (const msg of msgs) {
       if (msg?.method === 'initialize') {
         const agentClient = msg.params?.clientInfo?.name

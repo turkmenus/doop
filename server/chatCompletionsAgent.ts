@@ -201,19 +201,13 @@ interface ChatToolCall {
   id: string
   type: 'function'
   function: { name: string; arguments: string }
-  thought_signature?: string
   /** provider data the call must carry back, e.g. Gemini's thought signature */
   extra_content?: unknown
 }
 
 /** a `tool_use` block as this transport keeps it: the call's `extra_content`
- *  (and legacy top-level `thought_signature`) stays with it for the next
- *  request. Never reaches the Messages API. */
-type ChatToolUseBlock = Anthropic.ToolUseBlockParam & {
-  extra_content?: unknown
-  thought_signature?: string
-  thoughtSignature?: string
-}
+ *  stays with it for the next request. Never reaches the Messages API. */
+type ChatToolUseBlock = Anthropic.ToolUseBlockParam & { extra_content?: unknown }
 type MistralBlock = TurnBlock & { mistralContent?: CompletionContentPart[] }
 
 function toMessages(
@@ -241,14 +235,11 @@ function toMessages(
         if (block.type === 'text') texts.push(block.text)
         else if (block.type === 'thinking') thoughts.push(block.thinking)
         else if (block.type === 'tool_use') {
-          const rawBlock = block as ChatToolUseBlock
-          const signature = rawBlock.thought_signature ?? rawBlock.thoughtSignature
-          const { extra_content } = rawBlock
+          const { extra_content } = block as ChatToolUseBlock
           calls.push({
             id: block.id,
             type: 'function',
             function: { name: block.name, arguments: JSON.stringify(block.input ?? {}) },
-            ...(signature ? { thought_signature: signature } : {}),
             ...(extra_content === undefined ? {} : { extra_content }),
           })
         }
@@ -397,24 +388,11 @@ function fromCompletion(body: CompletionBody, label: string, nativeContent = fal
          validation then returns a usable error to the model */
       input = {}
     }
-    const rawCall = call as {
-      id?: string
-      function?: { name?: string; arguments?: string; thought_signature?: string; thoughtSignature?: string }
-      thought_signature?: string
-      thoughtSignature?: string
-      extra_content?: unknown
-    }
-    const signature =
-      rawCall.thought_signature ??
-      rawCall.thoughtSignature ??
-      rawCall.function?.thought_signature ??
-      rawCall.function?.thoughtSignature
     const block: ChatToolUseBlock = {
       type: 'tool_use',
       id: call.id || `call_${randomUUID()}`,
       name: call.function?.name || 'unknown',
       input: input as Record<string, unknown>,
-      ...(signature ? { thought_signature: signature } : {}),
       ...(call.extra_content === undefined ? {} : { extra_content: call.extra_content }),
     }
     content.push(block)
