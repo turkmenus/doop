@@ -74,7 +74,7 @@ import {
  */
 
 export type ServerProvider = 'anthropic' | 'azure' | 'mistral' | 'ollama'
-export type Provider = ServerProvider | AccountKind | 'claude-local' | CliAgentProvider | 'gemini-cloud'
+type Provider = ServerProvider | AccountKind | 'claude-local' | CliAgentProvider | 'gemini-cloud'
 
 export interface AgentTurnRequest {
   /** ordered system blocks; `cache` marks an Anthropic cache breakpoint */
