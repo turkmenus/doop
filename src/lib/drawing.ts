@@ -1,6 +1,10 @@
+import { editorSession, type EditorSession } from './editorSession'
+import { prepareCaptureStyles } from './captureStyleAssets'
 import type { Frame } from '../../shared/types'
 import { api, errorMessage } from './api'
-import { recordCreate, recordUpdates, trackSave } from './history'
+import { commitVersionedFrame } from './frameMutations'
+import { recordCreate, recordFrameAround, trackSave } from './history'
+import { framedShapesDocument, saveWrappedShells, shapesInside } from './canvasGroups'
 import { currentPageCanvas } from './pages'
 import { useStore } from './store'
 import { bodyPlacementOrigin } from './frameBridge'
@@ -8,6 +12,8 @@ import { currentPaper } from './paper'
 import type { ResolvedTheme } from './theme'
 import type { DrawingTool } from './tools'
 import { paddedBounds, subpathsData } from './svgPath'
+import { isCanvasElementHtml } from '../../shared/canvasPreview'
+import { DOOP_ATTR } from '../../shared/doopAttrs'
 
 export interface Point {
   x: number
@@ -58,7 +64,7 @@ export const DRAWING_INK = '#202124'
 export const DRAWING_INK_ON_DARK = '#f2f2f2'
 
 /** A standalone element sits on the canvas paper, so its ink inverts with the
- *  paper's tone (the theme, or the page's own colour). Inside a frame the
+ *  paper's tone (the theme, or the page's own color). Inside a frame the
  *  document's own background applies, and the frame cannot know the viewer's
  *  theme, so it keeps the dark ink. */
 export function drawingInk(target: DrawingTarget, tone: ResolvedTheme): string {
@@ -71,12 +77,11 @@ const names: Record<DrawingTool, string> = {
   text: 'Text',
   frame: 'Frame',
 }
-let pendingDrawing: Promise<void> = Promise.resolve()
 
 /** Standalone elements use the same persistence, layers and export as frames,
  *  with transparent chrome. The marker stays in HTML through undo and copying. */
 export function isCanvasElement(html: string): boolean {
-  return /<body\b[^>]*\bdata-doop-canvas-element=/i.test(html)
+  return isCanvasElementHtml(html)
 }
 
 export function drawingTarget(point: Point, tool: DrawingTool): DrawingTarget | null {
@@ -129,13 +134,31 @@ function round(value: number): number {
   return Math.round(value * 100) / 100
 }
 
+/** A layer lands on whole pixels, as in Figma: the pointer's world position at
+ *  a fractional zoom is never what a person means. A box rounds its corner and
+ *  its size apart, so a circle or a Shift-squared box stays square; a path's
+ *  box grows out to the next whole pixel on every side, so the ink stays
+ *  exactly where it was drawn. */
+export function onPixelGrid(drawing: Drawing): Drawing {
+  if (drawing.tool !== 'path') {
+    const width = Math.max(1, Math.round(drawing.width))
+    const height = Math.max(1, Math.round(drawing.height))
+    return { ...drawing, x: Math.round(drawing.x), y: Math.round(drawing.y), width, height }
+  }
+  const x = Math.floor(drawing.x)
+  const y = Math.floor(drawing.y)
+  const width = Math.max(1, Math.ceil(drawing.x + drawing.width) - x)
+  const height = Math.max(1, Math.ceil(drawing.y + drawing.height) - y)
+  return { ...drawing, x, y, width, height }
+}
+
 /** DOM creation keeps typed text literal, including HTML-looking strings. */
-export function drawingElement(doc: Document, drawing: Drawing, standalone: boolean, ink = DRAWING_INK): Element {
+function drawingElement(doc: Document, drawing: Drawing, standalone: boolean, ink = DRAWING_INK): Element {
   const el =
     drawing.tool === 'path'
       ? doc.createElementNS('http://www.w3.org/2000/svg', 'svg')
       : doc.createElement(drawing.tool === 'text' ? 'p' : 'div')
-  el.setAttribute('data-doop-drawing', drawing.tool)
+  el.setAttribute(DOOP_ATTR.drawing, drawing.tool)
   el.setAttribute('data-name', names[drawing.tool])
   // Placed the way a design tool places a layer: absolute, by left and top
   // from the frame's corner, so moves rewrite those and groups can lay the
@@ -174,18 +197,24 @@ export function drawingDocument(drawing: Drawing, ink = DRAWING_INK): string {
   doc.body.style.cssText = 'width:100%;height:100%;margin:0;'
   if (drawing.tool === 'frame') doc.body.style.background = '#ffffff'
   else {
-    doc.body.setAttribute('data-doop-canvas-element', 'true')
+    doc.body.setAttribute(DOOP_ATTR.canvasElement, 'true')
     doc.body.append(drawingElement(doc, drawing, true, ink))
   }
   return '<!doctype html>\n' + doc.documentElement.outerHTML
 }
 
 /** Read the current document when committing, so edits received during the
- *  gesture survive. Use the normal API for collaboration and tracked history. */
-export function saveDrawing(drawing: Drawing, target: DrawingTarget): Promise<void> {
+ *  gesture survive. Use the normal API for collaboration and tracked history.
+ *  `wrap` (frames dragged out, not the click-placed one) takes in the
+ *  standalone shapes the new frame encloses, where they showed. */
+export function saveDrawing(
+  drawing: Drawing,
+  target: DrawingTarget,
+  options?: { wrap?: boolean; name?: string },
+): Promise<void> {
   // Read now, not when the queue reaches this save: the ink matches the paper the person drew on.
   const ink = drawingInk(target, currentPaper(target.pageId).tone)
-  const save = async () => {
+  const save = async (session: EditorSession) => {
     const s = useStore.getState()
     // This gesture is complete. Navigation only cancels drafts; queued saves
     // still belong to their recorded canvas/page, not the current viewport.
@@ -198,57 +227,117 @@ export function saveDrawing(drawing: Drawing, target: DrawingTarget): Promise<vo
       /* the store as it is after that wait: an edit made meanwhile is the
          document this drawing goes into */
       const live = useStore.getState().canvas
-      const canvas = live?.id === target.canvasId ? live : await api.getCanvas(target.canvasId)
+      const canvas = !session.disposed && live?.id === target.canvasId ? live : await api.getCanvas(target.canvasId)
       const frame = canvas.frames.find((f) => f.id === target.frameId)
       if (!frame || frame.locked || frame.hidden) {
-        s.pushNotice('Couldn’t add the drawing: its frame was deleted, locked, or hidden.')
+        if (!session.disposed) s.pushNotice('Couldn’t add the drawing: its frame was deleted, locked, or hidden.')
         return
       }
       const doc = new DOMParser().parseFromString(frame.html, 'text/html')
       const dx = frame.x + at.x
       const dy = frame.y + at.y
-      const local = { ...drawing, x: drawing.x - dx, y: drawing.y - dy }
       // Path points and bounds must use the same coordinate system.
-      local.points = drawing.points?.map((p) => ({ ...p, x: p.x - dx, y: p.y - dy }))
+      const local = onPixelGrid({
+        ...drawing,
+        x: drawing.x - dx,
+        y: drawing.y - dy,
+        points: drawing.points?.map((p) => ({ ...p, x: p.x - dx, y: p.y - dy })),
+      })
       const el = drawingElement(doc, local, false)
       el.id = `doop-drawing-${crypto.randomUUID()}`
       doc.body.append(el)
       const html = '<!doctype html>\n' + doc.documentElement.outerHTML
-      const saved = await api.updateFrame(frame.id, { html })
-      if (useStore.getState().canvas?.id !== target.canvasId) return
-      // Each completed drawing is its own undo step, even when drawn quickly.
-      recordUpdates([{ frameId: frame.id, before: { html: frame.html }, after: { html } }])
-      useStore.getState().upsertFrame(saved)
+      /* An earlier visit or a peer may have saved a new document before
+         its broadcast reached us. Never replace that document with this one. */
+      await commitVersionedFrame(frame, { html }, session)
+      if (session.disposed || useStore.getState().canvas?.id !== target.canvasId) return
       if (useStore.getState().activePageId === target.pageId) {
         useStore.getState().select(frame.id)
         useStore.getState().pickElement({ frameId: frame.id, selector: `#${el.id}` })
       }
     } else {
+      const placed = onPixelGrid(drawing)
+      const bounds = { x: placed.x, y: placed.y, width: placed.width, height: placed.height }
+      /* a frame dragged out around standalone shapes takes them in where
+         they showed — the store as the queue reaches this save, so shapes
+         drawn or moved meanwhile are judged then */
+      let wrapped: { shapes: Frame[]; scopes: Map<string, string> } | null = null
+      let skipped: { frame: Frame; reason: string }[] = []
+      let html = drawingDocument(placed, ink)
+      if (drawing.tool === 'frame' && options?.wrap) {
+        const live = useStore.getState().canvas
+        const canvas = !session.disposed && live?.id === target.canvasId ? live : await api.getCanvas(target.canvasId)
+        const found = shapesInside(canvas.frames, bounds, target.pageId)
+        skipped = found.skipped
+        const ready = prepareCaptureStyles(...found.shapes.map((f) => f.html))
+        if (ready) await ready
+        const built = found.shapes.length ? framedShapesDocument(html, bounds, found.shapes) : null
+        if (built) {
+          html = built.html
+          wrapped = { shapes: found.shapes, scopes: built.scopes }
+        }
+      }
       const frame: Frame = await api.createFrame(target.canvasId, {
-        name: names[drawing.tool],
+        name: options?.name ?? names[drawing.tool],
         pageId: target.pageId ?? undefined,
-        x: round(drawing.x),
-        y: round(drawing.y),
-        width: Math.max(1, round(drawing.width)),
-        height: Math.max(1, round(drawing.height)),
-        html: drawingDocument(drawing, ink),
+        ...bounds,
+        html,
       })
-      if (useStore.getState().canvas?.id !== target.canvasId) return
+      if (wrapped) {
+        /* the transfer finishes on the server wherever the person went:
+           the shells' deletes run either way, but only a canvas still open
+           gets the guarded step, the local move and the notices */
+        const entry =
+          !session.disposed && useStore.getState().canvas?.id === target.canvasId
+            ? recordFrameAround(frame, wrapped.shapes)
+            : null
+        if (entry) {
+          const store = useStore.getState()
+          store.upsertFrame(frame)
+          for (const f of wrapped.shapes) store.removeFrame(f.id)
+          if (store.activePageId === target.pageId) store.select(frame.id)
+          for (const skip of skipped) store.pushNotice(skip.reason)
+        }
+        /* awaited inside the queue, not tracked beside it: the next
+           queued drawing must read the frame after a kept shell's copy
+           was stripped from it, not before */
+        await saveWrappedShells(frame, wrapped.shapes, wrapped.scopes, entry, session)
+        return
+      }
+      if (session.disposed || useStore.getState().canvas?.id !== target.canvasId) return
+      const store = useStore.getState()
       recordCreate(frame)
-      useStore.getState().upsertFrame(frame)
-      if (useStore.getState().activePageId === target.pageId) useStore.getState().select(frame.id)
+      store.upsertFrame(frame)
+      for (const skip of skipped) store.pushNotice(skip.reason)
+      if (store.activePageId === target.pageId) store.select(frame.id)
     }
   }
-  return queueDrawingSave(save, 'Couldn’t save the drawing. Please try again.')
+  return queueDrawingSave(target.canvasId, save, 'Couldn’t save the drawing. Please try again.')
 }
+
+/* Only server ordering crosses visits. A fresh session waits on an old
+   drawing only when submitting another drawing to the same canvas. */
+const drawingTails = new Map<string, Promise<void>>()
 
 /** Creation and reparenting share a queue so consecutive gestures compose
  *  on the last saved document, even while the network is slow. */
-export function queueDrawingSave(save: () => Promise<void>, fallback: string): Promise<void> {
-  const pending = pendingDrawing.then(save).catch((err: unknown) => {
-    useStore.getState().pushNotice(errorMessage(err, fallback))
-  })
-  pendingDrawing = pending
+export function queueDrawingSave(
+  canvasId: string,
+  save: (session: EditorSession) => Promise<void>,
+  fallback: string,
+): Promise<void> {
+  const session = editorSession()
+  const prior = drawingTails.get(canvasId) ?? Promise.resolve()
+  const pending = prior
+    .then(() => save(session))
+    .catch((err: unknown) => {
+      if (session.disposed || useStore.getState().canvas?.id !== canvasId) return
+      useStore.getState().pushNotice(errorMessage(err, fallback))
+    })
+    .finally(() => {
+      if (drawingTails.get(canvasId) === pending) drawingTails.delete(canvasId)
+    })
+  drawingTails.set(canvasId, pending)
   trackSave(pending)
   return pending
 }

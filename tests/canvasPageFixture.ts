@@ -1,5 +1,8 @@
 import type { Page } from 'puppeteer-core'
-import type { Canvas, CanvasPageInfo, Frame } from '../shared/types'
+import type { WireComponentDef } from '../shared/components'
+import type { DesignToken } from '../shared/designTokens'
+import type { CanvasLibrary } from '../src/lib/api'
+import type { AgentTask, Canvas, CanvasPageInfo, Frame, Presence } from '../shared/types'
 import { fixtureUrl } from './browser'
 
 declare global {
@@ -8,6 +11,22 @@ declare global {
       seed: (frames: Frame[], canvas?: Partial<Canvas>) => void
       /** the page list as the room would send it after someone's edit */
       setPages: (pages: CanvasPageInfo[]) => void
+      /** the canvas's tokens as the room's `tokens` message would set them */
+      setTokens: (tokens: DesignToken[], themes: string[]) => void
+      /** a component as the room's `component` message would set it */
+      setComponent: (component: WireComponentDef) => void
+      /** the agents' tasks as the room's init would carry them */
+      setTasks: (tasks: AgentTask[]) => void
+      join: (presence: Presence) => void
+      leave: (clientId: string) => void
+      /** a frame changed as a peer's drag step or an agent's streamed chunk changes it */
+      patchFrame: (id: string, patch: Partial<Frame>) => void
+      /** the frame's HTML as the store holds it */
+      frameHtml: (id: string) => string
+      /** the canvas tool in use */
+      tool: () => string
+      /** a pan to the right that takes effect at once, where a wheel's waits for the next animation frame */
+      pan: (x: number) => void
     }
   }
 }
@@ -55,7 +74,19 @@ export async function prepareCanvasPage(page: Page): Promise<void> {
         ? { user: { id: 'u', name: 'Tester', email: 'tester@test.dev' }, session: { id: 's', userId: 'u' } }
         : path === '/api/canvases/c/fonts'
           ? []
-          : {}
+          : path === '/api/canvases/c/library'
+            ? ({
+                billing: false,
+                entitled: false,
+                canPublish: false,
+                library: false,
+                changes: [],
+                updates: [],
+              } satisfies CanvasLibrary)
+            : /* answered already: the onboarding questions' overlay would take the canvas's clicks */
+              path === '/api/me/onboarding'
+              ? { profile: { role: null, intent: null } }
+              : {}
     void request.respond({ status: 200, contentType: 'application/json', body: JSON.stringify(body) })
   })
 }

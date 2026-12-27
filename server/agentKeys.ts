@@ -2,7 +2,10 @@ import { createHash } from 'node:crypto'
 import { and, desc, eq, sql } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { db } from './db/index.ts'
+import { capture } from './analytics.ts'
+import { agentConnectionEvent } from './extensions.ts'
 import { agentKeys } from './db/schema.ts'
+import { session as authSession } from './db/auth-schema.ts'
 
 /**
  * Agent keys: account-scoped bearer credentials for the /mcp endpoint.
@@ -76,6 +79,8 @@ export async function createAgentKey(
     )
     .returning({ id: agentKeys.id })
   if (!inserted.length) return null
+  const event = agentConnectionEvent()
+  if (event) capture(userId, event, { kind: 'key' })
   return { ...info, secret }
 }
 
@@ -83,12 +88,23 @@ export function listAgentKeys(userId: string): Promise<AgentKeyInfo[]> {
   return db.select(publicColumns).from(agentKeys).where(eq(agentKeys.userId, userId)).orderBy(desc(agentKeys.createdAt))
 }
 
-/** Revocation is deletion: the next MCP request with the secret gets a 401. */
+/** The `userAgent` of the browser sessions a key's editor extension opened for its
+ *  canvas views (server/editorConnect.ts): they end with the key. */
+export function embedSessionAgent(keyId: string): string {
+  return `doop-editor-embed:${keyId}`
+}
+
+/** Revocation is deletion: the next MCP request with the secret gets a 401, and
+ *  the canvas views an editor extension signed in with it are signed out. */
 export async function deleteAgentKey(userId: string, id: string): Promise<boolean> {
   const gone = await db
     .delete(agentKeys)
     .where(and(eq(agentKeys.id, id), eq(agentKeys.userId, userId)))
     .returning({ id: agentKeys.id })
+  if (gone.length)
+    await db
+      .delete(authSession)
+      .where(and(eq(authSession.userId, userId), eq(authSession.userAgent, embedSessionAgent(id))))
   return gone.length > 0
 }
 
@@ -99,7 +115,7 @@ const touched = new Map<string, number>()
 const TOUCH_INTERVAL_MS = 60_000
 
 /** The MCP gate: a valid secret resolves to the account it acts as. */
-export async function verifyAgentKey(secret: string): Promise<{ userId: string } | null> {
+export async function verifyAgentKey(secret: string): Promise<{ userId: string; keyId: string } | null> {
   if (!/^dpk_[\w-]{20,}$/.test(secret)) return null
   const [key] = await db
     .select({ id: agentKeys.id, userId: agentKeys.userId })
@@ -114,5 +130,5 @@ export async function verifyAgentKey(secret: string): Promise<{ userId: string }
       .where(eq(agentKeys.id, key.id))
       .catch((err: unknown) => console.error('[agent-keys] lastUsedAt write failed', err))
   }
-  return { userId: key.userId }
+  return { userId: key.userId, keyId: key.id }
 }

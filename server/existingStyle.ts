@@ -1,9 +1,12 @@
 import { canvasPages, COMPONENTS_PAGE, framePageId } from '../shared/pages.ts'
-import type { Canvas } from '../shared/types.ts'
-import { authoredCss, hexesIn } from './reuseNotes.ts'
+import type { Canvas, Frame } from '../shared/types.ts'
+import type { ComponentDef } from '../shared/components.ts'
+import { componentClosure } from '../shared/frameCompose.ts'
+import { styleIn } from './authoredCss.ts'
+import { frameStyle, placedIn } from './storedText.ts'
 
 /**
- * What an agent should know before adding to a canvas that already has a look: the colours
+ * What an agent should know before adding to a canvas that already has a look: the colors
  * and fonts its frames share. Without it an agent asked
  * for "one more page" copies hex values and redraws the nav by hand, and the canvas ends up
  * with seven copies of a header instead of a component and a set of tokens.
@@ -11,55 +14,50 @@ import { authoredCss, hexesIn } from './reuseNotes.ts'
 
 /** Below this many frames there is no established style to read, only a first frame. */
 const MIN_FRAMES = 2
-const MAX_COLOURS = 8
+const MAX_COLORS = 8
 const MAX_FONTS = 4
 
 export interface ExistingStyle {
   frames: number
   /** most shared first; only filled when the canvas has no tokens */
-  colours: { value: string; frames: number }[]
+  colors: { value: string; frames: number }[]
   fonts: { family: string; frames: number }[]
 }
 
-const GENERIC_FONTS = new Set([
-  'serif',
-  'sans-serif',
-  'monospace',
-  'cursive',
-  'fantasy',
-  'system-ui',
-  'ui-sans-serif',
-  'ui-serif',
-  'ui-monospace',
-  'inherit',
-  'initial',
-  'unset',
-  '-apple-system',
-  'blinkmacsystemfont',
-])
-
-/** The first named family of each font-family declaration, `var(--…)` and generics left out. */
-function fontsIn(css: string): Set<string> {
-  const found = new Set<string>()
-  for (const match of css.matchAll(/font-family\s*:\s*([^;}]+)/gi)) {
-    const first = (match[1] ?? '')
-      .split(',')[0]
-      ?.trim()
-      .replace(/^['"]|['"]$/g, '')
-    if (!first || first.startsWith('var(') || GENERIC_FONTS.has(first.toLowerCase())) continue
-    found.add(first)
-  }
-  return found
-}
-
 /** How many frames name each value, most first. */
-function tally(perFrame: Set<string>[], limit: number): { value: string; frames: number }[] {
+function tally(perFrame: (readonly string[])[], limit: number): { value: string; frames: number }[] {
   const counts = new Map<string, number>()
   for (const values of perFrame) for (const value of values) counts.set(value, (counts.get(value) ?? 0) + 1)
   return [...counts]
     .map(([value, frames]) => ({ value, frames }))
     .sort((a, b) => b.frames - a.frames)
     .slice(0, limit)
+}
+
+/** The colors and fonts each frame shows: those its own HTML names, and those in the markup of the
+ *  components it uses, as they are now. */
+function shownStyles(defs: readonly ComponentDef[], frames: readonly Frame[]) {
+  const brought = new Map<string, { colors: string[]; fonts: string[] }>()
+  const broughtBy = (id: string) => {
+    let style = brought.get(id)
+    if (!style)
+      brought.set(
+        id,
+        (style = styleIn(
+          componentClosure([id], defs)
+            .map(({ template }) => template)
+            .join('\n'),
+        )),
+      )
+    return style
+  }
+  return frames.map((frame) => {
+    const styles = [frameStyle(frame), ...[...placedIn(frame, defs).keys()].map(broughtBy)]
+    return {
+      colors: [...new Set(styles.flatMap(({ colors }) => colors))],
+      fonts: [...new Set(styles.flatMap(({ fonts }) => fonts))],
+    }
+  })
 }
 
 /** The established style of a canvas, or null when it has fewer than two of the user's frames. */
@@ -73,23 +71,17 @@ export function existingStyle(canvas: Canvas): ExistingStyle | null {
   const frames = canvas.frames.filter((frame) => !frame.demo && !library.has(framePageId(canvas, frame)))
   if (frames.length < MIN_FRAMES) return null
   /* with tokens the palette is already named: nothing to read off the frames */
-  if ((canvas.tokens ?? []).length) return { frames: frames.length, colours: [], fonts: [] }
-  const css = frames.map((frame) => authoredCss(frame.html))
-  const colours = tally(
-    css.map(
-      ({ sheets, inline }) =>
-        new Set([
-          ...sheets.flatMap((sheet) => [...hexesIn(sheet, { sheet: true })]),
-          ...inline.flatMap((style) => [...hexesIn(style, { sheet: false })]),
-        ]),
-    ),
-    MAX_COLOURS,
+  if ((canvas.tokens ?? []).length) return { frames: frames.length, colors: [], fonts: [] }
+  const styles = shownStyles(canvas.components ?? [], frames)
+  const colors = tally(
+    styles.map((style) => style.colors),
+    MAX_COLORS,
   )
   const fonts = tally(
-    css.map(({ sheets, inline }) => new Set([...sheets, ...inline].flatMap((block) => [...fontsIn(block)]))),
+    styles.map((style) => style.fonts),
     MAX_FONTS,
   ).map(({ value, frames }) => ({ family: value, frames }))
-  return { frames: frames.length, colours, fonts }
+  return { frames: frames.length, colors, fonts }
 }
 
 /** What to do with it, in the words both get_canvas and the resident kickoff use. */
@@ -98,12 +90,12 @@ export function existingStyleBrief(style: ExistingStyle, { tokens }: { tokens: b
     `This canvas already has a style: ${style.frames} frames set it. New work follows it rather than a fresh brief.`,
   ]
   if (!tokens) {
-    const colours = style.colours.map((colour) => `${colour.value} (${colour.frames} frames)`).join(', ')
+    const colors = style.colors.map((color) => `${color.value} (${color.frames} frames)`).join(', ')
     const fonts = style.fonts.map((font) => `${font.family} (${font.frames} frames)`).join(', ')
     lines.push(
       'It has no design tokens yet. Before your first new frame, read its values off the existing frames' +
-        (colours
-          ? ` (shared colours: ${colours}` + (fonts ? `; fonts: ${fonts})` : ')')
+        (colors
+          ? ` (shared colors: ${colors}` + (fonts ? `; fonts: ${fonts})` : ')')
           : fonts
             ? ` (fonts: ${fonts})`
             : '') +
@@ -112,7 +104,7 @@ export function existingStyleBrief(style: ExistingStyle, { tokens }: { tokens: b
     )
   }
   lines.push(
-    'Do not rewrite the existing frames to use new tokens or components (no replace_matching) unless the human asked: ' +
+    'Do not rewrite the existing frames to use new tokens or components unless the human asked: ' +
       'when you finish, offer to bring them onto the same tokens and components.',
   )
   return lines.join(' ')

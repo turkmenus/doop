@@ -6,6 +6,7 @@ export const common: Catalog['common'] = {
   delete: 'Excluir',
   close: 'Fechar',
   copy: 'Copiar',
+  cut: 'Recortar',
   copied: 'Copiado',
   back: 'Voltar',
   loading: 'Carregando…',
@@ -15,4 +16,5 @@ export const common: Catalog['common'] = {
   minutesAgo: 'há {count} min',
   hoursAgo: 'há {count} h',
   daysAgo: 'há {count} d',
+  details: 'Detalhes',
 }

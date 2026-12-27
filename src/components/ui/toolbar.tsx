@@ -4,8 +4,8 @@ import { cn } from '@/lib/utils'
 import { Tooltip } from './tooltip'
 
 /* The floating island of quiet controls over the canvas — the tool rail, the
-   zoom pill. Its buttons grow to a 40px touch target on phones — small
-   enough to read as a toolbar, big enough to hit. */
+   zoom pill. Its measures are the same at every width: 28px buttons 2px
+   apart, 5px in from the ends. */
 function Toolbar({
   orientation = 'horizontal',
   className,
@@ -30,7 +30,9 @@ function Toolbar({
 }
 
 /** Forwards its ref so it can anchor a Radix popper (`DropdownMenuTrigger
- *  asChild`, `Tooltip`): without the ref the menu never gets positioned. */
+ *  asChild`, `Tooltip`): without the ref the menu never gets positioned.
+ *  On a phone an `::after` widens what a finger can hit to 30 x 36px, up to the
+ *  next button, without changing how the button is drawn. */
 const ToolbarButton = React.forwardRef<HTMLButtonElement, React.ComponentProps<'button'>>(function ToolbarButton(
   { className, ...props },
   ref,
@@ -41,7 +43,7 @@ const ToolbarButton = React.forwardRef<HTMLButtonElement, React.ComponentProps<'
       type="button"
       data-slot="toolbar-button"
       className={cn(
-        'grid min-h-10 min-w-10 place-items-center rounded-[7px] border-0 bg-transparent px-1.5 text-[12px] text-ink-soft transition-[color,background-color,scale] duration-150 ease-out-quint hover:bg-paper-deep hover:text-ink active:scale-95 motion-reduce:transition-none sm:size-7 sm:min-h-0 sm:min-w-0 sm:px-0 [&_svg]:size-3.5',
+        'relative grid size-7 place-items-center rounded-[7px] border-0 bg-transparent p-0 text-[12px] text-ink-soft transition-[color,background-color,scale] duration-150 ease-out-quint hover:bg-paper-deep hover:text-ink active:scale-95 motion-reduce:transition-none phone:after:absolute phone:after:-inset-x-px phone:after:-inset-y-1 [&_svg]:size-3.5',
         className,
       )}
       {...props}
@@ -64,15 +66,14 @@ function ToolbarControl({
     <Tooltip label={label} side={side}>
       {/* a disabled button swallows pointer events — the span keeps the tooltip */}
       <span className="inline-flex">
-        {/* relative: the corner for a ToolbarDot */}
-        <ToolbarButton aria-label={label} className={cn('relative', className)} {...props} />
+        <ToolbarButton aria-label={label} className={className} {...props} />
       </span>
     </Tooltip>
   )
 }
 
 /** The small live dot on a toolbar button's corner: an agent at work, a
- *  message waiting, a failed run. The colour comes in through `className`. */
+ *  message waiting, a failed run. The color comes in through `className`. */
 function ToolbarDot({ className }: { className: string }) {
   return (
     <span
@@ -135,7 +136,7 @@ function ToolbarHighlight({ activeKey, className }: { activeKey: string; classNa
 }
 
 function ToolbarDivider({ className, ...props }: React.ComponentProps<'div'>) {
-  return <div data-slot="toolbar-divider" className={cn('mx-0.5 h-[18px] w-px bg-line-soft', className)} {...props} />
+  return <div data-slot="toolbar-divider" className={cn('mx-1 h-[18px] w-px bg-line-soft', className)} {...props} />
 }
 
 export { Toolbar, ToolbarButton, ToolbarControl, ToolbarDivider, ToolbarDot, ToolbarHighlight }

@@ -17,7 +17,6 @@ function stubHost(overrides: Partial<ActionHost> = {}): ActionHost {
     guest: false,
     presenting: false,
     hideUiActive: true,
-    agentsOpen: false,
     openPalette: vi.fn(),
     openAgent: vi.fn(),
     openShortcuts: vi.fn(),
@@ -35,7 +34,6 @@ function stubHost(overrides: Partial<ActionHost> = {}): ActionHost {
     duplicateCanvas: vi.fn(),
     present: vi.fn(),
     toggleHideUi: vi.fn(),
-    toggleAgents: vi.fn(),
     ...overrides,
   }
 }
@@ -104,6 +102,7 @@ describe('nativeMenus', () => {
       null,
       'docs',
       'customer-support',
+      'feedback',
       null,
       'upgrade',
     ])
@@ -111,14 +110,76 @@ describe('nativeMenus', () => {
 
   it('marks toggles as checkable', () => {
     const view = nativeMenus().find((m) => m.id === 'view')!
-    expect(items(view).find((i) => i.id === 'rulers')).toMatchObject({ checkable: true, accelerator: 'Shift+KeyR' })
+    expect(items(view).find((i) => i.id === 'rulers')).toMatchObject({ checkable: true })
     expect(items(view).find((i) => i.id === 'zoom-in')).toMatchObject({ checkable: false })
+  })
+
+  /* the menu fires a key equivalent whenever the page leaves the key alone,
+     and the page takes every shortcut it runs: one that types (N, ⇧N, ⌫)
+     fires only while someone types, and a shell that often called such a pick
+     a click sent N typed fast into a frame's text to the next frame */
+  it('gives a shell that cannot tell a key from a click no key equivalent that types', () => {
+    const view = nativeMenus().find((m) => m.id === 'view')!
+    expect(items(view).find((i) => i.id === 'zoom-next-frame')).toMatchObject({ accelerator: null })
+    expect(items(view).find((i) => i.id === 'zoom-previous-frame')).toMatchObject({ accelerator: null })
+    expect(items(view).find((i) => i.id === 'rulers')).toMatchObject({ accelerator: null })
+    expect(items(view).find((i) => i.id === 'zoom-in')!.accelerator).toMatch(/Cmd/)
+    const typing = nativeMenus()
+      .flatMap(items)
+      .filter((i) => i.accelerator && !/(^|\+)(Cmd|Ctrl|Alt)\+/.test(i.accelerator))
+      .map((i) => `${i.id}: ${i.accelerator}`)
+    expect(typing).toEqual([])
+  })
+
+  it('gives a shell that hears its keys every key equivalent, hints included', () => {
+    vi.stubGlobal('__DOOP_MENU_KEYS__', true)
+    const view = nativeMenus().find((m) => m.id === 'view')!
+    expect(items(view).find((i) => i.id === 'zoom-next-frame')).toMatchObject({ accelerator: 'KeyN' })
+    expect(items(view).find((i) => i.id === 'zoom-previous-frame')).toMatchObject({ accelerator: 'Shift+KeyN' })
+    expect(items(view).find((i) => i.id === 'rulers')).toMatchObject({ accelerator: 'Shift+KeyR' })
+    const arrange = nativeMenus().flatMap(items)
+    expect(arrange.find((i) => i.id === 'bring-to-front')).toMatchObject({ accelerator: 'BracketRight' })
   })
 })
 
 describe('nativeStates', () => {
   it('disables everything while no canvas is open', () => {
     expect(nativeStates().every(([, enabled, checked]) => !enabled && checked !== true)).toBe(true)
+  })
+
+  it('keeps standalone placement commands that only change frame fields', async () => {
+    const { actionById, isEnabled } = await import('../src/lib/actions/registry')
+    const { standaloneSelector } = await import('../src/lib/layerTargets')
+    const prior = useStore.getState()
+    const shape = {
+      id: 'f1',
+      canvasId: 'c1',
+      html: '<body data-doop-canvas-element="true"><div data-doop-instance="card"><p data-doop-locked="true">Child</p></div></body>',
+    } as import('../shared/types').Frame
+    try {
+      setActionHost(stubHost())
+      useStore.setState({
+        canvas: {
+          id: 'c1',
+          name: 'Canvas',
+          createdAt: 0,
+          updatedAt: 0,
+          propertyWriter: 'server',
+          frames: [shape, { ...shape, id: 'f2' }],
+        },
+        selectedId: shape.id,
+        selectedIds: [shape.id, 'f2'],
+        selectedElement: { frameId: shape.id, selector: standaloneSelector(shape)! },
+      })
+      for (const id of ['align-left', 'rotate-right', 'round-to-pixel'])
+        expect(isEnabled(actionById(id)), id).toBe(true)
+      expect(isEnabled(actionById('flip-horizontal'))).toBe(false)
+      useStore.setState({ selectedElement: { frameId: shape.id, selector: 'p' } })
+      expect(isEnabled(actionById('toggle-locked'))).toBe(true)
+      expect(isEnabled(actionById('rotate-left'))).toBe(false)
+    } finally {
+      useStore.setState(prior, true)
+    }
   })
 
   it('reports what a canvas allows and which toggles are on', () => {
@@ -219,5 +280,46 @@ describe('the shell bridge', () => {
     handler({ payload: { id: 'shortcuts', key: false } })
     handler({ payload: { id: 'no-such-command', key: false } })
     expect(host.openShortcuts).toHaveBeenCalledOnce()
+  })
+
+  it('takes a pick that echoes a key just typed for that key, though the shell calls it a click', () => {
+    vi.stubGlobal('__DOOP_APP_MENU__', true)
+    initAppMenu()
+    const [, handler] = listen.mock.calls[0] as [string, (e: { payload: unknown }) => void]
+    setActionHost(stubHost())
+    const nextFrame = ACTIONS.find((a) => a.id === 'zoom-next-frame')!
+    const run = vi.spyOn(nextFrame, 'run').mockReturnValue(undefined)
+    const comment = document.createElement('textarea')
+    document.body.append(comment)
+    comment.focus()
+    const now = vi.spyOn(performance, 'now').mockReturnValue(1000)
+    const type = (key: string) => {
+      const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })
+      comment.dispatchEvent(event)
+      return event
+    }
+    /* a key the page took never reaches the menu: a click right after it is a click */
+    const taken = (e: Event) => e.preventDefault()
+    comment.addEventListener('keydown', taken)
+    type('n')
+    comment.removeEventListener('keydown', taken)
+    handler({ payload: { id: 'zoom-next-frame', key: false } })
+    expect(run).toHaveBeenCalledOnce()
+    run.mockClear()
+    /* an N typed into a comment: the menu's echo of it is not a command */
+    type('n')
+    handler({ payload: { id: 'zoom-next-frame', key: false } })
+    expect(run).not.toHaveBeenCalled()
+    /* one key excuses one pick, and only its own command's */
+    handler({ payload: { id: 'zoom-next-frame', key: false } })
+    expect(run).toHaveBeenCalledOnce()
+    type('i')
+    handler({ payload: { id: 'zoom-next-frame', key: false } })
+    expect(run).toHaveBeenCalledTimes(2)
+    /* a click on the item long after the key is a click */
+    type('n')
+    now.mockReturnValue(2000)
+    handler({ payload: { id: 'zoom-next-frame', key: false } })
+    expect(run).toHaveBeenCalledTimes(3)
   })
 })

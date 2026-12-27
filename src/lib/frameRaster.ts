@@ -1,5 +1,8 @@
 import type { Frame } from '../../shared/types'
 import { snapshotFrame } from './frameBridge'
+import { composeFrame } from './frameCompose'
+import { useStore } from './store'
+import { loadFramePages } from './ws'
 
 /**
  * Render a frame to an image in this browser: the document is inlined into
@@ -13,7 +16,7 @@ import { snapshotFrame } from './frameBridge'
  * the caller falls back to the server's renderer.
  */
 
-export type RasterType = 'png' | 'jpeg'
+type RasterType = 'png' | 'jpeg'
 
 /** A box inside the frame, in frame pixels. */
 export interface ClipRect {
@@ -45,9 +48,30 @@ export async function rasterizeFrame(frame: Frame, opts: RasterOptions): Promise
   /* an unmounted frame renders from its saved HTML; a mounted one whose
      pixels cannot all be read is for the server */
   if (snapshot && snapshot.html === null) throw new Error('the frame cannot be drawn here')
-  const html = snapshot?.html ?? frame.html
+  const html = snapshot?.html ?? (await savedHtml(frame))
   const svg = await inlineDocument(html, { width: frame.width, height: frame.height, signal })
   return drawSvg(svg, { width: frame.width, height: frame.height, ...opts })
+}
+
+/** A small backing layer for the live document during a deep zoom out. Never
+ * open a page, fall back to saved HTML or ask the server for a screenshot. */
+export async function zoomPreview(frameId: string, width: number, height: number, signal: AbortSignal) {
+  const snapshot = await snapshotFrame(frameId)
+  if (!snapshot?.html || signal.aborted) return null
+  const svg = await inlineDocument(snapshot.html, { width, height, signal, preview: true })
+  signal.throwIfAborted()
+  // The preview only needs to cover the overview. Bound its longest edge
+  // even on a very tall document.
+  const scale = Math.min(1, 768 / Math.max(width, height))
+  return paintSvg(svg, { width, height, scale, signal })
+}
+
+/** The HTML of a frame that is not on screen: read with its page first when
+ *  this browser has not loaded that page, so it never draws a blank or old copy. */
+async function savedHtml(frame: Frame): Promise<string> {
+  await loadFramePages([frame.id])
+  /* the store's source, as a document of its own: the canvas's styles composed in */
+  return composeFrame(useStore.getState().canvas?.frames.find((f) => f.id === frame.id)?.html ?? frame.html)
 }
 
 /** The frame as an SVG file: the same self-contained document the raster
@@ -58,7 +82,7 @@ export async function frameSvg(frame: Frame, opts: { clip?: ClipRect; signal?: A
   const signal = opts.signal ?? AbortSignal.timeout(RESOURCE_FETCH_MS)
   const snapshot = await snapshotFrame(frame.id)
   if (snapshot && snapshot.html === null) throw new Error('the frame cannot be drawn here')
-  const svg = await inlineDocument(snapshot?.html ?? frame.html, {
+  const svg = await inlineDocument(snapshot?.html ?? (await savedHtml(frame)), {
     width: frame.width,
     height: frame.height,
     signal,
@@ -103,6 +127,8 @@ export async function cropRaster(
 }
 
 interface InlineOptions {
+  /** Automatic previews can only fetch public Doop assets. */
+  preview?: boolean
   width: number
   height: number
   signal: AbortSignal
@@ -144,10 +170,14 @@ const MEDIA_RULE = 4
  *  viewport units become the frame's px, and `@media` rules are kept or
  *  dropped by what a window of the frame's size matches. A hidden iframe of
  *  that size answers the queries, so every feature (width, orientation,
- *  aspect ratio, the person's colour scheme) is judged as the canvas does. */
+ *  aspect ratio, the person's color scheme) is judged as the canvas does. */
 class FrameViewport {
   private frame: HTMLIFrameElement | null = null
-  constructor(private readonly size: { width: number; height: number }) {}
+  private readonly size: { width: number; height: number }
+
+  constructor(size: { width: number; height: number }) {
+    this.size = size
+  }
 
   /** before url()s are inlined, so no data: URL is ever rewritten */
   units(css: string): string {
@@ -220,6 +250,32 @@ function stripExecutable(doc: Document): void {
   }
 }
 
+/* an XML name without a colon (XML 1.0 NCName) */
+const NAME_START =
+  'A-Z_a-z\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u02FF\\u0370-\\u037D\\u037F-\\u1FFF\\u200C-\\u200D' +
+  '\\u2070-\\u218F\\u2C00-\\u2FEF\\u3001-\\uD7FF\\uF900-\\uFDCF\\uFDF0-\\uFFFD\\u{10000}-\\u{EFFFF}'
+const NAME_REST = `${NAME_START}\\-.0-9\\u00B7\\u0300-\\u036F\\u203F-\\u2040`
+const XML_ATTR_NAME = new RegExp(`^(xml:)?[${NAME_START}][${NAME_REST}]*$`, 'u')
+
+/* HTML the XML serializer writes out verbatim but no XML parser reads back,
+   which would make the SVG unreadable (and its raster fail): a comment
+   holding `--` or ending in `-`, and an attribute named the way only HTML
+   allows (`@click`, `:class`, `x-on:click`). Neither paints anything, the
+   bindings least of all once the scripts are gone, so both go. A template's
+   content is serialized too, though no walk of the document reaches it. */
+function dropNonXml(root: Document | DocumentFragment): void {
+  const comments = (root.ownerDocument ?? (root as Document)).createTreeWalker(root, NodeFilter.SHOW_COMMENT)
+  const found: Node[] = []
+  while (comments.nextNode()) found.push(comments.currentNode)
+  for (const comment of found) comment.parentNode?.removeChild(comment)
+  for (const el of root.querySelectorAll('*')) {
+    for (const attr of Array.from(el.attributes)) {
+      if (attr.namespaceURI === null && !XML_ATTR_NAME.test(attr.name)) el.removeAttributeNode(attr)
+    }
+    if (el instanceof HTMLTemplateElement) dropNonXml(el.content)
+  }
+}
+
 /** One SVG, sized to the frame, holding the document with every external
  *  resource inlined. Exported for tests. */
 export async function inlineDocument(html: string, opts: InlineOptions): Promise<string> {
@@ -227,7 +283,7 @@ export async function inlineDocument(html: string, opts: InlineOptions): Promise
   const base = new URL(doc.querySelector('base[href]')?.getAttribute('href') ?? '', document.baseURI).href
   const viewport = opts.standalone ? new FrameViewport(opts) : null
   try {
-    return await inlineInto(doc, base, new ResourceCache(opts.signal, viewport), viewport, opts)
+    return await inlineInto(doc, base, new ResourceCache(opts.signal, viewport, opts.preview), viewport, opts)
   } finally {
     viewport?.dispose()
   }
@@ -249,6 +305,7 @@ async function inlineInto(
   /* nothing runs inside one either: scripts, and the <base> that has done its job */
   for (const el of doc.querySelectorAll('script, base, link:not([rel~="stylesheet"])')) el.remove()
   stripExecutable(doc)
+  dropNonXml(doc)
 
   const work: Promise<void>[] = []
   for (const link of doc.querySelectorAll('link[rel~="stylesheet"][href]')) {
@@ -376,16 +433,37 @@ function isInlineUrl(ref: string): boolean {
  *  export, and the server's renderer can still load it. */
 class ResourceCache {
   private readonly pending = new Map<string, Promise<Blob>>()
-  constructor(
-    readonly signal: AbortSignal,
-    /** settles each imported stylesheet as `inlineDocument` does the page's */
-    private readonly viewport: FrameViewport | null = null,
-  ) {}
+  readonly signal: AbortSignal
+  /** settles each imported stylesheet as `inlineDocument` does the page's */
+  private readonly viewport: FrameViewport | null
+  private readonly preview: boolean
+
+  constructor(signal: AbortSignal, viewport: FrameViewport | null, preview = false) {
+    this.preview = preview
+    this.signal = signal
+    this.viewport = viewport
+  }
 
   private blob(url: string): Promise<Blob> {
     let pending = this.pending.get(url)
     if (!pending) {
-      pending = fetch(url, { signal: this.signal, credentials: 'same-origin' }).then((res) => {
+      // A design can name arbitrary URLs. Zooming must not issue authenticated
+      // requests or contact third-party hosts on behalf of a sandboxed iframe.
+      if (this.preview) {
+        const asset = new URL(url)
+        if (
+          asset.origin !== location.origin ||
+          asset.search ||
+          asset.username ||
+          asset.password ||
+          !/^\/a\/[\w-]+\.\w+$/.test(asset.pathname)
+        )
+          return Promise.resolve(new Blob())
+      }
+      pending = fetch(url, {
+        signal: this.signal,
+        ...(this.preview ? { credentials: 'omit', cache: 'force-cache' } : { credentials: 'same-origin' }),
+      }).then((res) => {
         if (!res.ok) throw new Error(`${res.status} fetching ${url}`)
         return res.blob()
       })
@@ -432,6 +510,10 @@ interface DrawOptions extends RasterOptions {
  *  renderer paints a frame with no background, and a JPEG has no alpha to
  *  keep. */
 async function drawSvg(svg: string, opts: DrawOptions): Promise<Blob> {
+  return encode(await paintSvg(svg, opts), opts)
+}
+
+async function paintSvg(svg: string, opts: Omit<DrawOptions, 'type'>): Promise<HTMLCanvasElement> {
   /* a data: URL, not a blob: one — Chromium taints the canvas for a
      foreignObject SVG drawn from a blob URL, and the export needs toBlob */
   const image = await loadImage(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`, opts.signal)
@@ -451,7 +533,7 @@ async function drawSvg(svg: string, opts: DrawOptions): Promise<Blob> {
     Math.round(opts.width * opts.scale),
     Math.round(opts.height * opts.scale),
   )
-  return encode(canvas, opts)
+  return canvas
 }
 
 function loadImage(url: string, signal?: AbortSignal): Promise<HTMLImageElement> {

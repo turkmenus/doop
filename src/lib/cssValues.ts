@@ -4,7 +4,7 @@
  * turned into a CSS value the element can carry inline.
  */
 
-/** `rgb(…)` / `rgba(…)` as `#rrggbb`; null for a fully transparent colour
+/** `rgb(…)` / `rgba(…)` as `#rrggbb`; null for a fully transparent color
  *  or anything that is not an rgb triplet. */
 export function rgbToHex(color: string, includeTransparent = false): string | null {
   const m = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+)\s*)?\)$/.exec(color.trim())
@@ -96,4 +96,11 @@ export function borderSummary(widths: [number | null, number | null, number | nu
   const on = names.filter((_, i) => (widths[i] ?? 0) > 0)
   const width = Math.max(...widths.map((w) => w ?? 0))
   return { width, sides: on.length === 0 || on.length === 4 ? '' : on.join(' ') }
+}
+
+export function commonValue<T, V>(items: readonly T[], read: (item: T) => V): V | null {
+  if (!items.length) return null
+  const value = read(items[0]!)
+  for (let i = 1; i < items.length; i++) if (read(items[i]!) !== value) return null
+  return value
 }

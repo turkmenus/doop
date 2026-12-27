@@ -1,9 +1,11 @@
 /* The ChatGPT app surface of the MCP server. ChatGPT (and any MCP Apps host)
    can render an HTML component next to a tool result; here that is a preview
    card showing the frames a tool just touched, rendered from the public
-   /i/<frame>.png route, with a button that opens the canvas. The model keeps
-   getting the same text results it always did — the component only reads
-   `structuredContent`, so other MCP clients are unaffected.
+   /i/<frame>.png route, with a button that opens it in Doop: the frame itself
+   when the card shows one, else the canvas, each frame then carrying its own
+   Open link. The model keeps getting the same text results it always did —
+   the component only reads `structuredContent`, so other MCP clients are
+   unaffected.
 
    Two generations of host API coexist: the MCP Apps standard
    (`_meta.ui.*`, `text/html;profile=mcp-app`, `ui/notifications/tool-result`
@@ -12,30 +14,35 @@
    component works whichever one the host speaks. */
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { frameLength } from './storedText.ts'
 import { env } from './env.ts'
+import { SCREENSHOT_QUALITY } from './previews.ts'
 import type { Frame } from '../shared/types.ts'
 
 /* Hosts cache the component by URI, so a change to the markup or script
    below must bump the version or linked users keep the old card. A chat
    that holds a retired URI fails with "Failed to fetch template", so a
    bumped version is ADDED to RETIRED_PREVIEW_URIS, never replaced. */
-const PREVIEW_VERSION = 3
+const PREVIEW_VERSION = 5
 export const FRAME_PREVIEW_URI = `ui://doop/frame-preview-${PREVIEW_VERSION}.html`
-export const RETIRED_PREVIEW_URIS: readonly string[] = [
+const RETIRED_PREVIEW_URIS: readonly string[] = [
   'ui://doop/frame-preview-1.html',
   'ui://doop/frame-preview-2.html',
+  'ui://doop/frame-preview-3.html',
+  'ui://doop/frame-preview-4.html',
 ]
 const PREVIEW_MIME = 'text/html;profile=mcp-app'
 
-export type FramePreview = {
+type FramePreview = {
   id: string
   name: string
   width: number
   height: number
-  /** public PNG render of the frame's CURRENT design, cache-busted per edit.
-   *  Scale 1 on purpose: it is what `get_frame_screenshot` renders by default,
-   *  so the card's load is usually a cache hit, and a 1x frame is already far
-   *  wider than a chat card. */
+  /** public render of the frame's CURRENT design, cache-busted per edit: the
+   *  very image `get_frame_screenshot` returns by default (JPEG, scale 1, its
+   *  quality; `frameScreenshot` in previews.ts), so the card's load is usually
+   *  a cache hit, and a 1x frame is already far wider than a chat card.
+   *  Empty for a one-off capture that has no matching public image. */
   image_url: string
   /** the canvas, scrolled to this frame */
   url: string
@@ -61,9 +68,11 @@ export function previewOf(canvas: { id: string; name: string }, frames: Frame[])
       name: f.name,
       width: f.width,
       height: f.height,
-      image_url: `${origin()}/i/${f.id}.png?scale=1&v=${f.updatedAt}`,
+      /* `card`: served from this origin even where `/i/` redirects to the bucket, which the
+         card's content policy (resourceDomains below) does not allow */
+      image_url: `${origin()}/i/${f.id}.jpg?scale=1&quality=${SCREENSHOT_QUALITY}&v=${f.updatedAt}&card`,
       url: `${canvasUrl}?frame=${f.id}`,
-      empty: f.html.trim().length === 0,
+      empty: frameLength(f) === 0,
     })),
   }
 }
@@ -79,8 +88,34 @@ export function previewToolMeta(invoking: string, invoked: string): Record<strin
   }
 }
 
+/* The clients known to show the card inside the conversation: ChatGPT and
+   Claude, each under the name it sends on `initialize` and the name its OAuth
+   application registered with (what handleMcpRequest falls back to after a
+   restart or a token refresh, until the client initializes again). Compared
+   in lower case, an mcp-remote bridge's suffix dropped. `openai-mcp (Codex)`
+   and `codex-mcp-client` are Codex and stay off. */
+const EMBEDDING_CLIENTS: ReadonlySet<string> = new Set([
+  'openai-mcp',
+  'chatgpt',
+  'anthropic/claudeai',
+  'claude',
+  'claude-ai',
+  'doop for claude desktop',
+])
+const BRIDGE_SUFFIX = / \(via mcp-remote [^)]*\)$/
+
+/** Whether the connecting client is told about the card. Only a listed client
+ *  is: any other one may support MCP Apps with nowhere to embed a card, as Pi
+ *  does, whose adapter opened one browser tab per get_canvas, edit and
+ *  screenshot, with "Open in Doop" landing a signed-out browser on the sign-in
+ *  page. Everyone else keeps the text results, which are the same either way. */
+export function embedsPreview(clientName: string | undefined): boolean {
+  if (!clientName) return false
+  return EMBEDDING_CLIENTS.has(clientName.trim().toLowerCase().replace(BRIDGE_SUFFIX, ''))
+}
+
 const WIDGET_DESCRIPTION =
-  'Shows a rendered preview of the Doop frames this tool touched, with a button that opens the canvas.'
+  'Shows a rendered preview of the Doop frames this tool touched, with links that open each frame in Doop.'
 
 /** Registers the component resource. One per server instance; the host
  *  fetches it once per URI and caches it, so the URI doubles as a version. */
@@ -133,7 +168,7 @@ function registerPreviewResource(server: McpServer, uri: string): void {
 
    The CSS reads the host's design tokens (`--color-background-primary` …)
    with fallbacks, so inside ChatGPT the card takes the thread's surface and
-   text colours instead of bringing its own. */
+   text colors instead of bringing its own. */
 export function framePreviewHtml(): string {
   return `<!doctype html>
 <html lang="en">
@@ -178,11 +213,15 @@ export function framePreviewHtml(): string {
   .grid { display: grid; gap: 12px; align-items: start; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
   .grid.one { grid-template-columns: 1fr; }
   .card { border: 1px solid var(--line); border-radius: var(--border-radius-md, 12px); overflow: hidden; background: var(--well); }
-  .card a { display: block; text-decoration: none; color: inherit; }
+  .card > a { display: block; text-decoration: none; color: inherit; cursor: pointer; }
+  .card > a:hover .shot, .card > a:focus-visible .shot { outline: 2px solid var(--ink); outline-offset: -2px; }
   .shot { display: block; width: 100%; background: var(--well); object-fit: contain; object-position: top; }
   .meta { display: flex; justify-content: space-between; gap: 8px; padding: 8px 10px; background: var(--surface); border-top: 1px solid var(--line); font-size: 12px; }
   .meta b { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .meta span { color: var(--ink-soft); flex: none; }
+  .meta .side { display: flex; gap: 10px; align-items: baseline; flex: none; }
+  .meta .frame-open { color: var(--brand); font-weight: 600; text-decoration: none; }
+  .meta .frame-open:hover { text-decoration: underline; }
   .empty { color: var(--ink-soft); font-size: 13px; margin: 0; }
   .shot.missing { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; min-height: 96px; color: var(--ink-soft); font-size: 12px; }
   .retry { appearance: none; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--ink); font: inherit; font-size: 12px; padding: 4px 12px; cursor: pointer; }
@@ -232,10 +271,15 @@ export function framePreviewHtml(): string {
   function render(data) {
     if (!data || !data.canvas) { root.innerHTML = '<p class="empty">Nothing to preview yet.</p>'; reportSize(); return; }
     var frames = Array.isArray(data.frames) ? data.frames : [];
+    /* one frame shown: the button opens it, not the canvas around it. With
+       several, it opens the canvas and each frame has its own Open link. */
+    var single = frames.length === 1 && frames[0].url ? frames[0] : null;
+    var target = single ? single.url : data.canvas.url;
     var html = '<div class="head"><div><div class="title">' + esc(data.canvas.name || 'Canvas') + '</div>' +
       '<div class="sub">' + (frames.length === 1 ? '1 frame' : frames.length + ' frames') + ' · Doop</div></div>' +
-      '<button class="open" type="button" data-href="' + esc(data.canvas.url) + '">Open in Doop</button></div>';
-    if (!frames.length) html += '<p class="empty">This canvas has no frames yet.</p>';
+      '<button class="open" type="button" data-href="' + esc(target) + '" title="' + esc(single ? 'Open ' + single.name + ' in Doop' : 'Open the canvas in Doop') + '">Open in Doop</button></div>';
+    if (single && !single.image_url) html += '<p class="empty">Captured during playback</p>';
+    else if (!frames.length) html += '<p class="empty">This canvas has no frames yet.</p>';
     else {
       var shown = frames.slice(0, MAX_SHOWN);
       html += '<div class="grid' + (frames.length === 1 ? ' one' : '') + '">';
@@ -245,8 +289,9 @@ export function framePreviewHtml(): string {
         var shot = f.empty
           ? '<div class="shot missing" style="aspect-ratio:' + esc(ratio) + '; max-height: 240px;"><span>Design in progress</span></div>'
           : '<img class="shot" src="' + esc(f.image_url) + '" alt="' + esc(f.name) + '" loading="lazy" style="aspect-ratio:' + esc(ratio) + '; max-height: 480px;" />';
-        html += '<div class="card"><a href="' + esc(f.url) + '" data-href="' + esc(f.url) + '">' + shot + '</a>' +
-          '<div class="meta"><b>' + esc(f.name) + '</b><span>' + esc(f.width) + '×' + esc(f.height) + '</span></div></div>';
+        var openLink = single ? '' : '<a class="frame-open" href="' + esc(f.url) + '" data-href="' + esc(f.url) + '" title="Open ' + esc(f.name) + ' in Doop">Open</a>';
+        html += '<div class="card"><a href="' + esc(f.url) + '" data-href="' + esc(f.url) + '" title="Open ' + esc(f.name) + ' in Doop">' + shot + '</a>' +
+          '<div class="meta"><b>' + esc(f.name) + '</b><div class="side"><span>' + esc(f.width) + '×' + esc(f.height) + '</span>' + openLink + '</div></div></div>';
       }
       if (frames.length > shown.length) {
         var rest = frames.length - shown.length;
@@ -272,6 +317,13 @@ export function framePreviewHtml(): string {
     var box = document.createElement('div');
     box.className = 'shot missing';
     box.style.aspectRatio = img.style.aspectRatio;
+    /* A timed capture is kept only briefly. The enclosing link can still open the live frame. */
+    if (new URL(img.src).searchParams.has('capture')) {
+      box.textContent = 'Timed preview unavailable · Open in Doop';
+      img.parentNode.replaceChild(box, img);
+      reportSize();
+      return;
+    }
     box.innerHTML = '<span>Preview not ready yet</span><button class="retry" type="button">Retry</button>';
     box.querySelector('.retry').addEventListener('click', function (e) {
       e.preventDefault(); e.stopPropagation();

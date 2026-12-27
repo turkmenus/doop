@@ -1,9 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useStore } from '../lib/store'
-import { roleByAgentName } from '../../shared/agents'
+import { isJobWorker, roleByAgentName } from '../../shared/agents'
 import { useRoster } from '../hooks/use-roster'
-import { useIsMobile } from '../hooks/use-mobile'
-import { usePanelLayout } from '../lib/panelLayout'
+import { useCanvasLayout } from '../hooks/use-mobile'
 import { Sheet, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from './ui/sheet'
 import { cn } from '@/lib/utils'
 import { Button } from './ui/button'
@@ -15,7 +14,7 @@ import { useT } from '../lib/i18n'
 const obHint = 'text-body text-ink-soft'
 /* the copy-this-command affordance inside a step */
 const obCopy =
-  'self-start rounded-md border-line bg-paper-deep px-[9px] py-1 font-mono text-[11.5px] font-normal text-ink shadow-none hover:translate-x-0 hover:translate-y-0 hover:border-ink-soft hover:bg-paper-deep hover:shadow-none'
+  'self-start rounded-row border-line bg-paper-deep px-[9px] py-1 font-mono text-caption font-normal text-ink shadow-none hover:translate-x-0 hover:translate-y-0 hover:border-ink-soft hover:bg-paper-deep hover:shadow-none'
 
 /**
  * Getting-started checklist, whose whole point is getting an agent of their
@@ -45,10 +44,26 @@ function save(p: Progress) {
   localStorage.setItem(LS_KEY, JSON.stringify(p))
 }
 
+/** Line the card up under the tools when it fits. The stack changes height
+ *  with Layers, the card with progress and language. Docked tools fill the column. */
+function alignChecklist(card: HTMLElement | null) {
+  const rail = document.querySelector('[data-canvas-tool-rail]')
+  if (!card?.parentElement || !rail) return
+  const place = () => {
+    const gap = card.getBoundingClientRect().top - rail.getBoundingClientRect().bottom
+    card.style.left = gap >= 10 ? 'var(--checklist-left)' : 'var(--chrome-left)'
+  }
+  const observer = new ResizeObserver(place)
+  observer.observe(card)
+  observer.observe(card.parentElement)
+  observer.observe(rail)
+  place()
+  return () => observer.disconnect()
+}
+
 export function Onboarding({ canvasId }: { canvasId: string }) {
   const t = useT()
-  const isMobile = useIsMobile()
-  const docked = usePanelLayout() === 'docked'
+  const isPhone = useCanvasLayout() === 'phone'
   const tasks = useStore((s) => s.tasks)
   const presences = useStore((s) => s.presences)
   const [progress, setProgress] = useState<Progress>(load)
@@ -60,7 +75,8 @@ export function Onboarding({ canvasId }: { canvasId: string }) {
   const live = useMemo(() => {
     /* "connected" means an OUTSIDE agent over MCP — the resident team
        (Doop and the specialists) doesn't count towards the setup steps */
-    const outside = (name: string) => name !== '' && !roleByAgentName(name, roster)
+    /* …and neither does a background import, which only looks like one */
+    const outside = (name: string) => name !== '' && !roleByAgentName(name, roster) && !isJobWorker(name)
     const agentHere = Object.values(presences).some((p) => p.kind === 'agent' && outside(p.name))
     const agentWorked = tasks.some((t) => outside(t.agentName))
     return { connected: agentHere || agentWorked, tasked: agentWorked }
@@ -142,7 +158,7 @@ export function Onboarding({ canvasId }: { canvasId: string }) {
 
   const connect = showConnect && <ConnectModal canvasId={canvasId} onClose={() => setShowConnect(false)} />
 
-  if (isMobile) {
+  if (isPhone) {
     const done = [progress.connected, progress.tasked].filter(Boolean).length
     return (
       <>
@@ -151,19 +167,21 @@ export function Onboarding({ canvasId }: { canvasId: string }) {
           <SheetTrigger asChild>
             <Button
               variant="ghost"
-              className="pointer-events-auto absolute left-3 top-3 z-30 h-10 gap-2 rounded-full bg-surface px-3 text-xs font-semibold shadow-card"
+              /* drawn as the bar's pills are (BarPill): 36px, the pill
+                 radius, the ring, the chrome's 12px medium voice */
+              className="pointer-events-auto absolute top-3 left-3 z-30 h-9 gap-2 rounded-pill bg-surface px-3 text-label font-medium text-ink shadow-ring hover:bg-surface"
             >
               <SparkIcon size={14} className="text-brand" /> {t('canvas.gettingStarted')}
-              <span className="font-mono text-[10px] text-ink-faint">{done}/2</span>
+              <span className="text-caption text-ink-faint tabular-nums">{done}/2</span>
             </Button>
           </SheetTrigger>
           <SheetContent
             side="bottom"
-            className="max-h-[min(78svh,620px)] gap-0 overflow-y-auto rounded-t-2xl border-line bg-surface p-0 shadow-pop"
+            className="max-h-[min(78svh,620px)] gap-0 overflow-y-auto rounded-t-panel border-line bg-surface p-0 shadow-pop"
           >
             <div className="border-b border-line-soft px-5 py-4 pr-14">
-              <SheetTitle className="font-display text-lg font-extrabold">{t('canvas.gettingStarted')}</SheetTitle>
-              <SheetDescription className="mt-1 text-xs text-ink-soft">
+              <SheetTitle className="text-heading font-semibold">{t('canvas.gettingStarted')}</SheetTitle>
+              <SheetDescription className="mt-1 text-copy text-ink-soft">
                 {t('canvas.gettingStartedDescription')}
               </SheetDescription>
             </div>
@@ -171,7 +189,7 @@ export function Onboarding({ canvasId }: { canvasId: string }) {
             <Button
               variant="link"
               size="sm"
-              className="mx-5 mb-5 self-start px-0 text-xs text-ink-faint"
+              className="mx-5 mb-5 self-start px-0 text-caption text-ink-faint"
               onClick={dismiss}
             >
               {t('canvas.dismissChecklist')}
@@ -183,20 +201,10 @@ export function Onboarding({ canvasId }: { canvasId: string }) {
   }
 
   return (
-    /* bottom left of the canvas, beside the Layers panel in the tool rail's
-       column (--rail-left): the rail stops near the top, so the card can hug
-       the panel. A window too short to stack them (the rail ends ~308px down,
-       the card is up to ~250px tall) moves the card past the rail
-       (--chrome-left) so it can't cover the tools. Clear of the zoom control
-       on the right. Docked panels make the rail a full-height column, so the
-       card always sits past it */
-    <div
-      className={cn(
-        'pointer-events-auto absolute bottom-3.5 z-40 flex w-[340px] flex-col gap-3 rounded-panel bg-surface px-5 pt-4 pb-5 shadow-pop transition-[left] duration-150 max-md:right-4 max-md:bottom-4 max-md:left-auto',
-        docked
-          ? 'left-[var(--chrome-left,14px)]'
-          : 'left-[var(--rail-left,14px)] md:[@media(max-height:599px)]:left-[var(--chrome-left,14px)]',
-      )}
+    <aside
+      aria-label={t('canvas.gettingStarted')}
+      ref={alignChecklist}
+      className="pointer-events-auto absolute bottom-3.5 left-[var(--chrome-left,14px)] z-40 flex w-[min(340px,calc(100%-28px))] flex-col gap-3 rounded-panel bg-surface px-5 pt-4 pb-5 shadow-pop"
     >
       <header className="flex items-center justify-between">
         <span className="text-lead font-semibold">{t('canvas.gettingStarted')}</span>
@@ -207,7 +215,7 @@ export function Onboarding({ canvasId }: { canvasId: string }) {
 
       {checklist}
       {connect}
-    </div>
+    </aside>
   )
 }
 

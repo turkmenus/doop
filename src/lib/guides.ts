@@ -1,9 +1,10 @@
+import { beginMutation } from './editorMutation'
 import { nanoid } from 'nanoid'
 import type { CanvasGuide } from '../../shared/types'
 import { roundGuidePosition, sameGuide } from '../../shared/guides'
-import { MOBILE_QUERY } from '../hooks/use-mobile'
+import { readCanvasLayout } from '../hooks/use-mobile'
 import { api } from './api'
-import { historyEpoch, recordGuide, trackSave } from './history'
+import { recordGuide } from './history'
 import { useStore } from './store'
 
 type GuideState = Pick<ReturnType<typeof useStore.getState>, 'canvas' | 'activePageId' | 'rulers' | 'uiHidden'> & {
@@ -12,11 +13,7 @@ type GuideState = Pick<ReturnType<typeof useStore.getState>, 'canvas' | 'activeP
 }
 
 function phoneLayout(): boolean {
-  try {
-    return window.matchMedia(MOBILE_QUERY).matches
-  } catch {
-    return false
-  }
+  return readCanvasLayout() === 'phone'
 }
 
 /** The ruler guides on the page in view. Guides show with the rulers, and
@@ -35,6 +32,8 @@ export function newGuide(pageId: string, axis: CanvasGuide['axis'], at: number):
    order they were made. `saved` is what the server last accepted, which a
    failed write puts back when no newer edit of the guide is queued. */
 type GuideWrites = { tail: Promise<unknown>; latest: number; saved: CanvasGuide | null }
+/* The server must see already submitted writes in order across visits.
+   Only the originating session gets the undo entry and UI updates. */
 const writes = new Map<string, GuideWrites>()
 
 /** Save one guide change, `before` → `after` (null for "not there"), as one
@@ -47,13 +46,11 @@ export function commitGuide(canvasId: string, before: CanvasGuide | null, after:
   if (store.canvas?.id !== canvasId) return Promise.resolve()
   store.setGuideLocal(id, after)
   if (sameGuide(before, after)) return Promise.resolve()
+  const { current, track } = beginMutation(canvasId)
   const key = `${canvasId}:${id}`
   const queue = writes.get(key) ?? { tail: Promise.resolve(), latest: 0, saved: before }
   writes.set(key, queue)
   const seq = ++queue.latest
-  const epoch = historyEpoch()
-  /* the canvas this save was made on is still open, under the same history */
-  const current = () => useStore.getState().canvas?.id === canvasId && historyEpoch() === epoch
   const send = (): Promise<unknown> => (after ? api.putGuide(canvasId, after) : api.deleteGuide(canvasId, id))
   const task = queue.tail
     .then(send)
@@ -74,6 +71,5 @@ export function commitGuide(canvasId: string, before: CanvasGuide | null, after:
       if (queue.latest === seq) writes.delete(key)
     })
   queue.tail = task
-  trackSave(task)
-  return task
+  return track(task)
 }

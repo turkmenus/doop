@@ -1,5 +1,67 @@
 # Changelog
 
+## [0.17.1](https://github.com/doop-design/doop/compare/desktop-v0.17.0...desktop-v0.17.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **desktop:** give the macOS app its own keychain item ([#891](https://github.com/doop-design/doop/issues/891)) ([c1a545b](https://github.com/doop-design/doop/commit/c1a545b000ec303027700faebe9bd14f3b7b642f))
+* **desktop:** use Chromium for Linux pinch zoom and enable Windows touchpad zoom ([#897](https://github.com/doop-design/doop/issues/897)) ([81a5ce0](https://github.com/doop-design/doop/commit/81a5ce04322e26233f95e9ded10a3c3d5627ae72))
+
+## [0.17.0](https://github.com/doop-design/doop/compare/desktop-v0.16.0...desktop-v0.17.0) (2026-12-13)
+
+
+### Features
+
+* **desktop:** permit the prototype player to enter native fullscreen ([04e9017](https://github.com/doop-design/doop/commit/04e9017b54aa6610f732b5d2d4af0c301f05d356))
+* **editor:** add page search, fullscreen prototypes and desktop activity indicators ([#883](https://github.com/doop-design/doop/issues/883)) ([46aad9a](https://github.com/doop-design/doop/commit/46aad9adfc3f0201592cda1de20501d884bca64c))
+
+## [0.16.0](https://github.com/doop-design/doop/compare/desktop-v0.15.2...desktop-v0.16.0) (2026-12-11)
+
+
+### Features
+
+* **agent:** Mistral integration — Le Chat subscription, API key, server free tier, Vibe in Connect AI ([#761](https://github.com/doop-design/doop/issues/761)) ([f2dfee0](https://github.com/doop-design/doop/commit/f2dfee079634b19773ddf2d06b5e607d66d67c87))
+* **desktop:** run canvas tasks on OpenCode over ACP ([#779](https://github.com/doop-design/doop/issues/779)) ([18049d3](https://github.com/doop-design/doop/commit/18049d3cfc66d8e932463210f6d2dc24b75039d8))
+
+
+### Bug Fixes
+
+* **desktop:** let files dropped from Explorer reach the page on Windows ([#839](https://github.com/doop-design/doop/issues/839)) ([ae70757](https://github.com/doop-design/doop/commit/ae707576f7c33805486d821081515e2eee87780a))
+* **desktop:** stop typed keys firing macOS menu items, keep the shortcut hints ([#859](https://github.com/doop-design/doop/issues/859)) ([61b8658](https://github.com/doop-design/doop/commit/61b86583bc23a4cef25ab0aa57ead09c2dce4f95))
+
+## [0.15.2](https://github.com/doop-design/doop/compare/desktop-v0.15.1...desktop-v0.15.2) (2026-12-02)
+
+
+### Bug Fixes
+
+* **desktop:** run the Claude Plan on the API key or provider Claude Code is set up with ([#780](https://github.com/doop-design/doop/issues/780)) ([c42a3ac](https://github.com/doop-design/doop/commit/c42a3ace0b12fe95ed01940c2b15550246b8f269))
+
+
+### Documentation
+
+* **desktop:** point macOS builds at the Chromium shell ([#742](https://github.com/doop-design/doop/issues/742)) ([25869be](https://github.com/doop-design/doop/commit/25869be9779208db4dc789185b8172b2be394548))
+
+## [0.15.1](https://github.com/doop-design/doop/compare/desktop-v0.15.0...desktop-v0.15.1) (2026-11-28)
+
+
+### Bug Fixes
+
+* **desktop:** open the browser from the Linux AppImage so Google sign-in works ([#766](https://github.com/doop-design/doop/issues/766)) ([e6e7dc6](https://github.com/doop-design/doop/commit/e6e7dc6158728c721d90930f43de8f302d7aa528))
+
+## [0.15.0](https://github.com/doop-design/doop/compare/desktop-v0.14.0...desktop-v0.15.0) (2026-11-25)
+
+
+### Features
+
+* **desktop:** draw the Windows title bar in the page ([#521](https://github.com/doop-design/doop/issues/521)) ([1687192](https://github.com/doop-design/doop/commit/1687192ac4a1e05b55737dd27bce428db190a2e9))
+
+
+### Bug Fixes
+
+* **agent:** show why a Doop Agent run failed, and stop calling capped runs crashes ([#693](https://github.com/doop-design/doop/issues/693)) ([ac943b0](https://github.com/doop-design/doop/commit/ac943b05b7168f7e65c6d01d4d6fec01f29e10ad))
+* **desktop:** find Claude Code installed with WinGet or npm on Windows ([#716](https://github.com/doop-design/doop/issues/716)) ([3c33e57](https://github.com/doop-design/doop/commit/3c33e572585bf05a5518abfecde211f05acb6989))
+
 ## [0.14.0](https://github.com/kgoedecke/doop/compare/desktop-v0.13.0...desktop-v0.14.0) (2026-11-16)
 
 

@@ -1,42 +1,19 @@
 /**
- * Base64 data: URIs in HTML an agent submits. A frame is stored whole, sent
- * whole to every viewer on each edit and read whole by agents, so a font,
- * picture or clip pasted into it as base64 costs every one of those
- * round-trips (one frame carried a 40 KB TTF per weight). Agent writes that
- * add one are refused with what to do instead; the files go in by URL.
- *
- * Only what the write ADDS is refused: a URI the frame already holds (a PDF
- * import embeds its fonts this way) may be carried over by a rewrite or an
- * edit around it, or an agent could never touch such a frame again.
+ * What to tell an agent whose write added base64 to a frame, worded for the surface it wrote
+ * through, and what a frame already holds by that surface's rule. The detection is
+ * shared/inlineData.ts, which explains why such writes are refused.
  */
 
-export type Surface = 'mcp' | 'resident'
+import { heldText } from '../shared/frameCommands.ts'
+import { EMBEDDED, newInlineData, type Existing, type InlineData, type Surface } from '../shared/inlineData.ts'
+import type { Frame } from '../shared/types.ts'
+import { findComponent, serverFrameForms } from './componentActions.ts'
+import { store } from './store.ts'
 
-export interface InlineData {
-  mime: string
-  /** decoded size, roughly: three bytes per four base64 characters */
-  bytes: number
-}
-
-const DATA_URI = /data:([a-z0-9.+-]+\/[a-z0-9.+-]+)?((?:;[a-z0-9-]+=[^;,"'()\s]*)*);base64,([a-z0-9+/=_-]*)/gi
-
-/** The base64 data: URIs in `submitted` that `existing` does not already hold. */
-export function newInlineData(submitted: string, existing = ''): InlineData[] {
-  if (!/;base64,/i.test(submitted)) return []
-  const found: InlineData[] = []
-  for (const match of submitted.matchAll(DATA_URI)) {
-    if (existing && existing.includes(match[0])) continue
-    found.push({
-      mime: (match[1] ?? 'application/octet-stream').toLowerCase(),
-      bytes: Math.floor(((match[3] ?? '').length * 3) / 4),
-    })
-  }
-  return found
-}
-
-type Kind = 'font' | 'svg' | 'image' | 'media' | 'other'
+type Kind = 'font' | 'svg' | 'image' | 'media' | 'embedded' | 'other'
 
 function kindOf(mime: string): Kind {
+  if (mime === EMBEDDED) return 'embedded'
   if (mime.startsWith('font/') || /font|fontobject|opentype|truetype|woff/.test(mime)) return 'font'
   if (mime === 'image/svg+xml') return 'svg'
   if (mime.startsWith('image/')) return 'image'
@@ -62,6 +39,8 @@ function advice(kind: Kind, surface: Surface): string {
         : 'a picture: find one with search_images, search_icons or generate_image and use the URL it returns, or draw it as inline SVG/CSS.'
     case 'media':
       return 'video or audio: frames are designs, so show a poster image (search_images, generate_image) or link a hosted file by URL.'
+    case 'embedded':
+      return 'a block of base64 text (a packed script bundle, a compressed data file, a file as a string): a library loads from a CDN with <script src> or <link>; data in a design is a few representative rows written out, not the dataset; a picture goes in by the URL upload_asset, search_images or generate_image returns, and a font with upload_font. A frame is one screen of a design: an application with its code and all its pages packed inside does not belong in one. Put each screen in a frame of its own and wire them as a prototype.'
     case 'other':
       return 'a file: reference it by a hosted URL, or leave it out of the design.'
   }
@@ -70,19 +49,78 @@ function advice(kind: Kind, surface: Surface): string {
 /** What to tell an agent whose write added base64 data, or null when it added none. */
 export function inlineDataRefusal(
   submitted: string | undefined,
-  existing = '',
+  existing: Existing = '',
   surface: Surface = 'mcp',
 ): string | null {
   if (!submitted) return null
-  const found = newInlineData(submitted, existing)
+  return describeInlineData(newInlineData(submitted, existing), surface)
+}
+
+/** nextHtml checks the template after applying the replacement. Counting
+ * either fragment here would mistake search text or a partial URI for an upload. */
+export function componentUpdateFields(input: { find?: unknown; replace?: unknown }) {
+  const { find: _find, replace: _replace, ...fields } = input
+  return fields
+}
+
+/** Every string a call submits (markup, CSS, prop values), for the base64 check. */
+export function submittedText(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (Array.isArray(value)) return value.map(submittedText).join('\n')
+  if (value && typeof value === 'object') return Object.values(value).map(submittedText).join('\n')
+  return ''
+}
+
+/** What a component edit can carry over from the target definition or frame. */
+export function componentMarkup(canvasId: string, component?: unknown, frameId?: unknown) {
+  const html = (id: unknown) => {
+    if (typeof id !== 'string') return ''
+    const frame = store.getFrame(id)
+    return frame?.canvasId === canvasId ? storedHtmlOf(frame) : ''
+  }
+  const def = typeof component === 'string' ? findComponent(canvasId, component) : undefined
+  return def ? [def.template, def.css, def.rawCss, ...def.head, html(def.mainFrameId), html(frameId)] : html(frameId)
+}
+
+/** What to tell an agent about what its write added (`newInlineData`, wherever that was
+ *  found: here, or in a canvas actor that answered the finding), or null for nothing. */
+export function describeInlineData(found: readonly InlineData[], surface: Surface = 'mcp'): string | null {
   if (!found.length) return null
-  const total = found.reduce((sum, item) => sum + item.bytes, 0)
-  const mimes = [...new Set(found.map((item) => item.mime))]
+  const uris = found.filter((item) => item.mime !== EMBEDDED)
+  const blocks = found.filter((item) => item.mime === EMBEDDED)
+  const sum = (items: readonly InlineData[]) => size(items.reduce((total, item) => total + item.bytes, 0))
+  const count = (many: number, one: string) => `${many} ${one}${many === 1 ? '' : 's'}`
+  const embeds = [
+    ...(uris.length
+      ? [
+          `${count(uris.length, 'base64 data: URI')} (${[...new Set(uris.map((item) => item.mime))].join(', ')}; ${sum(uris)})`,
+        ]
+      : []),
+    ...(blocks.length ? [`${count(blocks.length, 'block')} of base64 text (${sum(blocks)})`] : []),
+  ]
   const kinds = [...new Set(found.map((item) => kindOf(item.mime)))]
   return [
-    `Refused, nothing was written: this HTML embeds ${found.length} base64 data: URI${found.length === 1 ? '' : 's'} (${mimes.join(', ')}; ${size(total)}).`,
-    'A frame is sent whole to every viewer and agent on each edit, so files go in by URL, never inline. For each one:',
+    `Refused, nothing was written: this HTML embeds ${embeds.join(' and ')}.`,
+    'A frame is sent whole to every viewer and agent on each edit, and every earlier state of it is kept, so files go in by URL, never inline. For each one:',
     ...kinds.map((kind) => `- ${advice(kind, surface)}`),
-    'Then send the HTML again without the data: URIs.',
+    `Then send the HTML again without the ${uris.length ? 'data: URIs' : 'base64'}${uris.length && blocks.length ? ' and the base64 blocks' : ''}.`,
   ].join('\n')
+}
+
+/** A frame's HTML in every form an agent may have read it in (stored, compact, and the full
+ *  form with what the canvas supplies): what a write may carry over without adding it, for
+ *  `inlineDataRefusal`'s `existing`. One rule for MCP set_frame_html and the canvas write
+ *  entry's edits (server/canvasWrites.ts). */
+export function heldForms(frame: Frame): string[] {
+  return heldText(serverFrameForms(frame))
+}
+
+/** A frame's stored HTML, what the resident counts as already in a frame, or nothing while
+ *  its HTML is not in memory. */
+export function storedHtmlOf(frame: { html: string }): string {
+  try {
+    return typeof frame.html === 'string' ? frame.html : ''
+  } catch {
+    return ''
+  }
 }

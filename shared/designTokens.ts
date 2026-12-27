@@ -1,5 +1,8 @@
+import { firstBlock, withoutBlock } from './htmlBlocks.ts'
+import { placeInHead } from './htmlSlots.ts'
+
 /**
- * Design tokens: a canvas's named design values (colours, spacing, radii,
+ * Design tokens: a canvas's named design values (colors, spacing, radii,
  * type), each a CSS custom property a frame uses by writing `var(--name)`.
  * The vocabulary is Paper's eleven token types, so an agent that knows
  * Paper's tools can call ours with the same payload, and the names follow
@@ -9,11 +12,13 @@
  * own HTML, in one managed `<style data-doop-tokens>` block, so every renderer
  * that reads frame HTML (the canvas, screenshots, PDF export, the iOS app)
  * resolves them without knowing about the canvas. `withTokenBlock` writes
- * that block; the browser runs it on its saves, the server on every frame
- * write and again on every frame that names a token whose value changes.
+ * that block. It is composed in wherever a frame is rendered or handed on
+ * (shared/frameCompose.ts), not kept in the frame's stored HTML, so a token's
+ * value changes without a frame being written.
  */
 
-export const TOKEN_BLOCK_ATTR = 'data-doop-tokens'
+import { DependencyIndex } from './dependencyIndex.ts'
+import { DOOP_ATTR } from './doopAttrs.ts'
 
 export const TOKEN_TYPES = [
   'color',
@@ -42,7 +47,7 @@ export const TOKEN_GROUPS: readonly (readonly TokenType[])[] = [
 ]
 
 /** The Tailwind v4 `@theme` namespace each type lives under. */
-export const TOKEN_NAMESPACE: Record<TokenType, string> = {
+const TOKEN_NAMESPACE: Record<TokenType, string> = {
   color: '--color-',
   opacity: '--opacity-',
   radius: '--radius-',
@@ -54,21 +59,6 @@ export const TOKEN_NAMESPACE: Record<TokenType, string> = {
   fontSize: '--text-',
   lineHeight: '--leading-',
   letterSpacing: '--tracking-',
-}
-
-/** The CSS properties the Design panel edits that may take each type. */
-export const TOKEN_PROPERTIES: Record<TokenType, readonly string[]> = {
-  color: ['color', 'background-color', 'border-color'],
-  opacity: ['opacity'],
-  radius: ['border-radius'],
-  spacing: ['gap', 'padding', 'row-gap', 'column-gap', 'width', 'height'],
-  container: ['width', 'max-width'],
-  breakpoint: [],
-  fontFamily: ['font-family'],
-  fontWeight: ['font-weight'],
-  fontSize: ['font-size'],
-  lineHeight: ['line-height'],
-  letterSpacing: ['letter-spacing'],
 }
 
 export interface DesignToken {
@@ -90,10 +80,6 @@ export type DesignTokenInput = Pick<DesignToken, 'name' | 'type' | 'value'> & {
   description?: string
   themes?: Record<string, string>
 }
-
-/** The attribute that switches a frame (or a subtree) to a token theme:
- *  `<html data-doop-theme="dark">`. */
-export const THEME_ATTR = 'data-doop-theme'
 export const MAX_TOKEN_THEMES = 8
 /** The theme a token's `value` belongs to: always there, never renamed or removed. */
 export const DEFAULT_THEME = 'default'
@@ -110,7 +96,7 @@ export interface ThemeRename {
 }
 
 /** The themes a token list defines values for, in the canvas's order first. */
-export function themesOf(tokens: readonly DesignToken[], order: readonly string[] = []): string[] {
+function themesOf(tokens: readonly DesignToken[], order: readonly string[] = []): string[] {
   const seen = new Set<string>()
   for (const token of tokens) for (const theme of Object.keys(token.themes ?? {})) seen.add(theme)
   return [...order.filter((theme) => seen.has(theme)), ...[...seen].filter((theme) => !order.includes(theme)).sort()]
@@ -131,10 +117,11 @@ export interface TokenEdit {
 
 /** What one entry of a create or set batch came to; errors ride in-band. */
 export type TokenResult =
-  { name: string; result: 'created' | 'updated' | 'deleted' } | { name: string; result: 'error'; message: string }
+  | { name: string; result: 'created' | 'updated' | 'deleted' }
+  | { name: string; result: 'error'; message: string }
 
 export const MAX_TOKENS = 500
-export const MAX_TOKEN_VALUE = 512
+const MAX_TOKEN_VALUE = 512
 export const MAX_TOKEN_DESCRIPTION = 1024
 
 const NAME_RE = /^--[a-zA-Z0-9_-]+$/
@@ -172,7 +159,7 @@ export function normalizeTokenValue(value: unknown): string | null {
   const trimmed = text.trim()
   if (!trimmed || trimmed.length > MAX_TOKEN_VALUE) return null
   if (/[;{}<>\n\r\\]/.test(trimmed)) return null
-  return trimmed
+  return /\bdevice-cmyk\s*\(/i.test(trimmed) ? null : trimmed
 }
 
 /** A token's value under a theme: its override there, else its default. */
@@ -211,30 +198,92 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-const BLOCK_RE = new RegExp(`<style\\b[^>]*\\b${TOKEN_BLOCK_ATTR}\\b[^>]*>[\\s\\S]*?</style>`, 'i')
+/** The tokens whose full name matches `pattern`: a case-insensitive glob where `*` is any run
+ *  of characters ("--color-*", "*-500", "*brand*"). The get_tokens filter on both surfaces. */
+export function tokensNamed<T extends { name: string }>(tokens: readonly T[], pattern: string): T[] {
+  const re = new RegExp(`^${pattern.split('*').map(escapeRegExp).join('.*')}$`, 'i')
+  return tokens.filter((token) => re.test(token.name))
+}
+
+/** What marks the `<style>` holding token values. */
+export const TOKEN_BLOCK = new RegExp(`\\b${DOOP_ATTR.tokens}\\b`, 'i')
 
 /** Whether the design names a token, through `var(--name)` or `var(--name,`. */
 export function usesToken(html: string, name: string): boolean {
   return new RegExp(`var\\(\\s*${escapeRegExp(name)}\\s*[,)]`).test(html)
 }
 
-/** The tokens a design names, directly or through an alias chain. */
-export function tokensUsedBy(html: string, tokens: readonly DesignToken[]): DesignToken[] {
-  const design = html.replace(BLOCK_RE, '')
-  const wanted = new Set<string>()
-  const queue = tokens.filter((t) => usesToken(design, t.name)).map((t) => t.name)
-  while (queue.length) {
-    const name = queue.pop()!
-    if (wanted.has(name)) continue
-    wanted.add(name)
-    const token = tokens.find((t) => t.name === name)
-    /* every var() inside a value counts, not only a whole-value alias: a
-       colour such as color-mix(in srgb, var(--ink) 50%, white) needs --ink */
-    for (const value of [token?.value ?? '', ...Object.values(token?.themes ?? {})]) {
-      for (const ref of referencedTokens(value)) queue.push(ref)
-    }
+// Token arrays belong to one resource set. The editor and the stores can
+// mutate them in place. Recheck the actual values, even if an edit, undo
+// or rollback reused the timestamp. Never keep the token objects here.
+const aliases = new WeakMap<readonly DesignToken[], DependencyIndex>()
+
+function tokenIndex(tokens: readonly DesignToken[]) {
+  let index = aliases.get(tokens)
+  if (!index) aliases.set(tokens, (index = new DependencyIndex()))
+  return index
+}
+
+function reads(index: DependencyIndex, token: DesignToken) {
+  const values = [token.value, ...Object.values(token.themes ?? {})]
+  const stamp = JSON.stringify(values)
+  const known = index.dependencies(token.name, stamp)
+  if (known) return known
+  const counts = new Map<string, number>()
+  for (const value of values) {
+    for (const ref of referencedTokens(value)) counts.set(ref, (counts.get(ref) ?? 0) + 1)
   }
-  return sortTokens(tokens.filter((t) => wanted.has(t.name)))
+  index.replace(token.name, stamp, counts)
+  return counts
+}
+
+/** Direct consumers only. A rename edits the token containing the var(),
+ * leaving further aliases untouched. Refresh every source before using
+ * the reverse map, including tokens never reached by a rendered frame. */
+export function tokenReaders(tokens: readonly DesignToken[], name: string): DesignToken[] {
+  const index = tokenIndex(tokens)
+  const present = new Set<string>()
+  for (const token of tokens) {
+    present.add(token.name)
+    reads(index, token)
+  }
+  for (const source of index.sources()) if (!present.has(source)) index.delete(source)
+  const readers = index.consumers(name)
+  // Dependency extraction is conservative. Match only a complete var()
+  // name before changing a value, preserving the token command's rules.
+  return readers
+    ? tokens.filter(
+        (token) =>
+          readers.has(token.name) &&
+          [token.value, ...Object.values(token.themes ?? {})].some((value) => usesToken(value, name)),
+      )
+    : []
+}
+
+/** All names a design reads, including missing targets. A later definition
+ * of one of those targets must expire the previous render. */
+export function tokenDependencyNames(html: string, tokens: readonly DesignToken[]): Set<string> {
+  const names = new Set<string>()
+  if (!html.includes('var(')) return names
+  const design = withoutBlock(html, firstBlock(html, 'style', TOKEN_BLOCK))
+  for (const match of design.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)\s*[,)]/g)) names.add(match[1]!)
+  if (!names.size || !tokens.length) return names
+  const index = tokenIndex(tokens)
+  const byName = new Map(tokens.map((token) => [token.name, token]))
+  for (const source of index.sources()) if (!byName.has(source)) index.delete(source)
+  // Set iteration visits each newly discovered name once, even in cycles.
+  for (const name of names) {
+    const token = byName.get(name)
+    if (token) for (const ref of reads(index, token).keys()) names.add(ref)
+  }
+  return names
+}
+
+/** Compose only the defined tokens in the closure, in their usual CSS order. */
+export function tokensUsedBy(html: string, tokens: readonly DesignToken[]): DesignToken[] {
+  if (!tokens.length || !html.includes('var(')) return []
+  const names = tokenDependencyNames(html, tokens)
+  return sortTokens(tokens.filter((token) => names.has(token.name)))
 }
 
 /** The custom properties a value reads through `var()`, anywhere in it. */
@@ -259,7 +308,7 @@ export function tokensCss(tokens: readonly DesignToken[], themeOrder: readonly s
        theme set, and an alias (substituted where it is declared) resolves
        there; a theme with no overrides still gets its block for the same reason */
     const pairs = sorted.map((t) => [t.name, effectiveValue(t, theme)] as const)
-    blocks.push(`:root[${THEME_ATTR}="${theme}"],[${THEME_ATTR}="${theme}"]{${declarations(pairs)}}`)
+    blocks.push(`:root[${DOOP_ATTR.theme}="${theme}"],[${DOOP_ATTR.theme}="${theme}"]{${declarations(pairs)}}`)
   }
   return blocks.join('\n')
 }
@@ -278,27 +327,24 @@ export function withTokenBlock(
   tokens: readonly DesignToken[],
   themeOrder: readonly string[] = [],
 ): string {
-  const existing = BLOCK_RE.exec(html)
-  const used = tokensUsedBy(html, tokens)
-  if (!used.length) return existing ? html.replace(BLOCK_RE, '') : html
-  const tag = `<style ${TOKEN_BLOCK_ATTR}>${tokensCss(used, themeOrder)}</style>`
+  return placeTokenBlock(html, tokensCss(tokensUsedBy(html, tokens), themeOrder))
+}
+
+/** The HTML with `css` as its managed token block: replaced where one is, put first in the
+ *  head where none is, removed when `css` is empty. The input itself when nothing changes. */
+export function placeTokenBlock(html: string, css: string): string {
+  const existing = firstBlock(html, 'style', TOKEN_BLOCK)
+  if (!css) return withoutBlock(html, existing)
+  const tag = `<style ${DOOP_ATTR.tokens}>${css}</style>`
   if (existing) {
-    if (existing[0] === tag) return html
-    return `${html.slice(0, existing.index)}${tag}${html.slice(existing.index + existing[0].length)}`
+    const { start, end } = existing
+    return html.slice(start, end) === tag ? html : `${html.slice(0, start)}${tag}${html.slice(end)}`
   }
-  const headOpen = /<head\b[^>]*>/i.exec(html)
-  if (headOpen) {
-    const at = headOpen.index + headOpen[0].length
-    return `${html.slice(0, at)}${tag}${html.slice(at)}`
-  }
-  /* no <head>: the parser hoists a leading <style> into the one it makes */
-  const htmlOpen = /<html\b[^>]*>/i.exec(html) ?? /<!doctype[^>]*>/i.exec(html)
-  const at = htmlOpen ? htmlOpen.index + htmlOpen[0].length : 0
-  return `${html.slice(0, at)}${tag}${html.slice(at)}`
+  return placeInHead(html, tag)
 }
 
 /** The stem a new token of each type is named from: `radius-1`, `color-2`. */
-export const TOKEN_NAME_STEM: Record<TokenType, string> = {
+const TOKEN_NAME_STEM: Record<TokenType, string> = {
   color: 'color',
   opacity: 'opacity',
   radius: 'radius',
@@ -321,17 +367,18 @@ export function nextTokenName(tokens: readonly Pick<DesignToken, 'name'>[], type
   }
 }
 
-/** The HTML with every `data-doop-theme="from"` switched to `to`. */
+/** The HTML (or CSS) with every `data-doop-theme="from"` switched to `to`, an unquoted one in
+ *  an attribute selector (`[data-doop-theme=from]`) too. */
 export function renameThemeAttrs(html: string, from: string, to: string): string {
   const escaped = from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   return html
-    .replace(new RegExp(`(${THEME_ATTR}\\s*=\\s*)(["'])${escaped}\\2`, 'g'), `$1$2${to}$2`)
-    .replace(new RegExp(`(${THEME_ATTR}\\s*=\\s*)${escaped}(?=[\\s/>])`, 'g'), `$1"${to}"`)
+    .replace(new RegExp(`(${DOOP_ATTR.theme}\\s*=\\s*)(["'])${escaped}\\2`, 'g'), `$1$2${to}$2`)
+    .replace(new RegExp(`(${DOOP_ATTR.theme}\\s*=\\s*)${escaped}(?=[\\s/>\\]])`, 'g'), `$1"${to}"`)
 }
 
 const ROOT_TAG_RE = /<(html|body)\b([^>]*)>/i
 /* a quoted value, or an unquoted one up to the next space or tag end */
-const THEME_ATTR_RE = new RegExp(`\\s*${THEME_ATTR}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\`]+))`, 'i')
+const THEME_ATTR_RE = new RegExp(`\\s*${DOOP_ATTR.theme}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\`]+))`, 'i')
 
 /** The theme a frame's root switches to, or null for the default. */
 export function frameTheme(html: string): string | null {
@@ -347,11 +394,11 @@ export function withFrameTheme(html: string, theme: string | null): string {
   const root = ROOT_TAG_RE.exec(html)
   if (!root) return html
   const attrs = root[2]!.replace(THEME_ATTR_RE, '')
-  const tag = `<${root[1]}${attrs}${theme ? ` ${THEME_ATTR}="${theme}"` : ''}>`
+  const tag = `<${root[1]}${attrs}${theme ? ` ${DOOP_ATTR.theme}="${theme}"` : ''}>`
   return `${html.slice(0, root.index)}${tag}${html.slice(root.index + root[0].length)}`
 }
 
-/** A name under its type's Tailwind namespace: `--primary` as a colour is
+/** A name under its type's Tailwind namespace: `--primary` as a color is
  *  `--color-primary`; a name already there is kept. */
 export function tailwindName(token: Pick<DesignToken, 'name' | 'type'>): string {
   const prefix = TOKEN_NAMESPACE[token.type]
@@ -362,7 +409,7 @@ export function tailwindName(token: Pick<DesignToken, 'name' | 'type'>): string 
 /** Each token's exported name: its type's Tailwind namespace, unless that
  *  collides with another token (`--primary` beside `--color-primary`), in
  *  which case the token keeps its own name so no property is written twice. */
-export function tailwindNames(tokens: readonly DesignToken[]): Map<string, string> {
+function tailwindNames(tokens: readonly DesignToken[]): Map<string, string> {
   const raw = new Set(tokens.map((t) => t.name))
   const counts = new Map<string, number>()
   for (const t of tokens) counts.set(tailwindName(t), (counts.get(tailwindName(t)) ?? 0) + 1)
@@ -390,13 +437,13 @@ export function tokensTailwind(tokens: readonly DesignToken[], themeOrder: reado
   const blocks = [`@theme {\n${lines.join('\n')}\n}`]
   for (const theme of allThemes(sorted, themeOrder)) {
     const lines = sorted.map((t) => `  ${renamed.get(t.name)}: ${rewrite(effectiveValue(t, theme))};`)
-    blocks.push(`[${THEME_ATTR}="${theme}"] {\n${lines.join('\n')}\n}`)
+    blocks.push(`[${DOOP_ATTR.theme}="${theme}"] {\n${lines.join('\n')}\n}`)
   }
   return blocks.join('\n\n')
 }
 
 const TYPE_LABEL: Record<TokenType, string> = {
-  color: 'Colour',
+  color: 'Color',
   opacity: 'Opacity',
   radius: 'Radius',
   spacing: 'Spacing',
@@ -407,10 +454,6 @@ const TYPE_LABEL: Record<TokenType, string> = {
   fontSize: 'Font size',
   lineHeight: 'Line height',
   letterSpacing: 'Letter spacing',
-}
-
-export function tokenTypeLabel(type: TokenType): string {
-  return TYPE_LABEL[type]
 }
 
 /** A markdown table per type: the styleguide's token section. */
@@ -459,10 +502,10 @@ export function tokensBrief(tokens: readonly DesignToken[], themeOrder: readonly
   const themes = themesOf(tokens, themeOrder)
   return (
     `Design tokens (${names}): use one by writing var(--name) in CSS — background: var(--color-primary) — ` +
-    `never the literal value, so a token change restyles every frame at once. Doop writes the values into ` +
-    `each frame's <style ${TOKEN_BLOCK_ATTR}> block by itself; do not define them yourself and keep that block. ` +
+    `never the literal value, so a token change restyles every frame at once. Doop supplies the values to ` +
+    `every frame by itself (a <style ${DOOP_ATTR.tokens}> block in what is rendered); do not define them yourself. ` +
     (themes.length
-      ? `Themes (${themes.join(', ')}) give some tokens a different value: put ${THEME_ATTR}="${themes[0]}" on a frame's <html> (or on one subtree) to switch it there. `
+      ? `Themes (${themes.join(', ')}) give some tokens a different value: put ${DOOP_ATTR.theme}="${themes[0]}" on a frame's <html> (or on one subtree) to switch it there. `
       : '') +
     `Breakpoint tokens describe responsive variants, which on a canvas are separate frames. ` +
     `Add a value the design needs and no token holds with create_tokens, rather than writing it into a frame.`

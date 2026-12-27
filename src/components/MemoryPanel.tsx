@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react'
-import type { GuidelineDoc, MemoryReference } from '../../shared/types'
+import type { GuidelineDoc } from '../../shared/types'
 import { canEditOpenCanvas, useStore } from '../lib/store'
-import { api } from '../lib/api'
+import { api, noticeFailure } from '../lib/api'
 import { timeAgo } from '../lib/time'
+import { Switch } from './ui/switch'
+import { TrashIcon } from './ui/icons'
 import { Button } from './ui/button'
 import { Badge } from './ui/badge'
 import { Input } from './ui/input'
@@ -16,10 +18,9 @@ import { getLocale, t as translate, useT } from '@/lib/i18n'
 
 const MAX_GUIDELINE_CHARS = 24_000
 const MAX_TITLE_CHARS = 80
-
 /* Timestamp/author line under a modal heading. */
-const meta = 'mt-1.5 text-[11.5px] text-ink-faint'
-const errorText = 'mt-2.5 text-[13px] text-accent-ink'
+const meta = 'mt-1.5 text-caption text-ink-faint'
+const errorText = 'mt-2.5 text-body text-accent-ink'
 const modalHead = 'flex flex-wrap items-baseline gap-2.5'
 
 /** Pretty display name: explicit title, else the prettified slug. */
@@ -43,40 +44,40 @@ function slugify(title: string): string {
     .slice(0, 64)
 }
 
-/** The Memory tab in the side panel: the canvas's design brain. References
- *  (pinned exemplar frames), Rules (the style guides), Decisions (captured
- *  feedback) — plus pending distiller proposals to accept or dismiss. */
+/* stable empty list, so a canvas without memory does not re-render the tab on every store update */
+const NO_DOCS: readonly GuidelineDoc[] = []
+
+/** Style guides, captured decisions and suggested rules for the canvas. */
 export function MemoryPanel() {
   const canvasId = useStore((s) => s.canvas?.id)
-  const docs = useStore((s) => s.canvas?.guidelines ?? [])
-  const references = useStore((s) => s.canvas?.references ?? [])
+  const docs = useStore((s) => s.canvas?.guidelines ?? NO_DOCS)
   const decisions = useStore((s) => s.decisions)
+  const captureEnabled = useStore((s) => s.canvas?.decisionCaptureEnabled !== false)
+  const [savingCapture, setSavingCapture] = useState(false)
+  const [deleteId, setDeleteId] = useState<string | null>(null)
+  const deleting = decisions.find((d) => d.id === deleteId)
   const proposals = useStore((s) => s.proposals)
   /* view and comment links read Memory; they do not curate it */
   const readOnly = useStore((s) => !canEditOpenCanvas(s))
   /** slug of the open guide, '' = create a new one, null = closed */
   const [openGuide, setOpenGuide] = useState<string | null>(null)
-  const [openRef, setOpenRef] = useState<string | null>(null)
   const t = useT()
 
   if (!canvasId) return null
 
   const pending = readOnly ? [] : proposals.filter((p) => p.status === 'pending')
-  const empty = docs.length === 0 && references.length === 0 && decisions.length === 0 && pending.length === 0
+  const empty = docs.length === 0 && decisions.length === 0 && pending.length === 0
 
   return (
     <PanelBody className="flex flex-col py-2">
       {empty && (
         <div className="border-b border-line-soft px-4 py-3.5">
-          <p className="text-[12.5px] leading-[1.5] font-semibold text-ink">{t('panels.memoryIntro')}</p>
+          <p className="text-body font-semibold text-ink">{t('panels.memoryIntro')}</p>
           <ul className="mt-2.5 flex flex-col gap-2 pl-4">
-            <li className="text-[12px] leading-[1.5] text-ink-soft">
-              <b>{t('panels.memoryReferences')}</b> {t('panels.memoryIntroReferences')}
-            </li>
-            <li className="text-[12px] leading-[1.5] text-ink-soft">
+            <li className="text-label leading-normal text-ink-soft">
               <b>{t('panels.memoryRules')}</b> {t('panels.memoryIntroRules')}
             </li>
-            <li className="text-[12px] leading-[1.5] text-ink-soft">
+            <li className="text-label leading-normal text-ink-soft">
               <b>{t('panels.memoryDecisions')}</b> {t('panels.memoryIntroDecisions')}
             </li>
           </ul>
@@ -84,12 +85,12 @@ export function MemoryPanel() {
       )}
 
       {pending.map((p) => (
-        <div key={p.id} className="mx-4 mt-3 rounded-[12px] border border-brand bg-surface px-3.5 py-3 shadow-card">
-          <div className="text-[10.5px] font-extrabold uppercase tracking-[0.08em] text-accent-ink">
+        <div key={p.id} className="mx-4 mt-3 rounded-card border border-brand bg-surface px-3.5 py-3 shadow-card">
+          <div className="text-micro font-semibold uppercase tracking-wider text-accent-ink">
             <DoopMark size={11} /> {t('panels.memorySuggestion')}
           </div>
-          <div className="mt-1.5 text-[13px] font-semibold leading-[1.45] text-ink">{p.rule.replace(/^-\s*/, '')}</div>
-          <div className="mt-1.5 text-[11.5px] leading-[1.45] text-ink-faint">
+          <div className="mt-1.5 text-body font-semibold text-ink">{p.rule.replace(/^-\s*/, '')}</div>
+          <div className="mt-1.5 text-caption text-ink-faint">
             {p.rationale} · {t('panels.memoryFromDecisions', { count: p.basedOn.length })} → “
             {p.guideTitle ?? guideTitle({ name: p.guideName })}”
           </div>
@@ -97,16 +98,20 @@ export function MemoryPanel() {
             <Button
               variant="ghost"
               size="sm"
-              className="text-[11.5px]"
-              onClick={() => api.resolveProposal(canvasId, p.id, false).catch(console.error)}
+              className="text-caption"
+              onClick={() =>
+                api.resolveProposal(canvasId, p.id, false).catch(noticeFailure(t('panels.memoryProposalFailed')))
+              }
             >
               {t('panels.memoryDismiss')}
             </Button>
             <Button
               variant="primary"
               size="sm"
-              className="text-[11.5px]"
-              onClick={() => api.resolveProposal(canvasId, p.id, true).catch(console.error)}
+              className="text-caption"
+              onClick={() =>
+                api.resolveProposal(canvasId, p.id, true).catch(noticeFailure(t('panels.memoryProposalFailed')))
+              }
             >
               {t('panels.memoryAddToRules')}
             </Button>
@@ -115,29 +120,12 @@ export function MemoryPanel() {
       ))}
 
       <ListSection>
-        <span>{t('panels.memoryReferences')}</span>
-      </ListSection>
-      {references.length === 0 ? (
-        <ListHint>{t('panels.memoryNoReferences')}</ListHint>
-      ) : (
-        references.map((r) => (
-          <ListRow key={r.id} className="gap-1 py-2.5" onClick={() => setOpenRef(r.id)}>
-            <RefThumb reference={r} />
-            <ListTitle>{r.title}</ListTitle>
-            <ListMeta>
-              {r.pinnedBy} · {timeAgo(r.pinnedAt)}
-            </ListMeta>
-          </ListRow>
-        ))
-      )}
-
-      <ListSection>
         <span>{t('panels.memoryRules')}</span>
         {!readOnly && (
           <Button
             variant="solid"
             size="sm"
-            className="flex-none text-[11.5px] font-bold"
+            className="flex-none text-caption font-semibold"
             onClick={() => setOpenGuide('')}
           >
             {t('panels.memoryNew')}
@@ -155,14 +143,48 @@ export function MemoryPanel() {
         </ListRow>
       ))}
 
-      {decisions.length > 0 && (
+      {(!readOnly || decisions.length > 0) && (
         <>
           <ListSection>
             <span>{t('panels.memoryDecisions')}</span>
           </ListSection>
-          {decisions.slice(0, 20).map((d) => (
+          {!readOnly && (
+            <ListItem className="gap-1">
+              <label className="flex items-center justify-between gap-2 text-body font-medium text-ink">
+                {t('panels.memoryCapture')}
+                <Switch
+                  size="sm"
+                  checked={captureEnabled}
+                  disabled={savingCapture}
+                  onCheckedChange={(enabled) => {
+                    setSavingCapture(true)
+                    void api
+                      .setDecisionCapture(canvasId, enabled)
+                      .catch(noticeFailure(t('panels.memoryCaptureFailed')))
+                      .finally(() => setSavingCapture(false))
+                  }}
+                />
+              </label>
+              <ListMeta>{t('panels.memoryCaptureHint')}</ListMeta>
+            </ListItem>
+          )}
+          {decisions.map((d) => (
             <ListItem key={d.id} title={d.summary ? `${d.from}: “${d.text}”` : undefined}>
-              <span className="text-[12.5px] leading-[1.45] text-ink">{d.summary ?? `“${d.text}”`}</span>
+              <div className="flex items-start justify-between gap-2">
+                <span className="min-w-0 text-body wrap-anywhere text-ink">{d.summary ?? `“${d.text}”`}</span>
+                {!readOnly && (
+                  <Button
+                    variant="bare"
+                    size="icon-sm"
+                    className="hover:text-accent-ink"
+                    title={t('panels.memoryDeleteDecision')}
+                    aria-label={t('panels.memoryDeleteDecision')}
+                    onClick={() => setDeleteId(d.id)}
+                  >
+                    <TrashIcon size="rail" />
+                  </Button>
+                )}
+              </div>
               <ListMeta>
                 {d.from}
                 {d.agentName ? ` → ${d.agentName}` : ''} · {timeAgo(d.at)}
@@ -173,115 +195,31 @@ export function MemoryPanel() {
         </>
       )}
 
+      {deleting && !readOnly && (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setDeleteId(null)
+          }}
+          title={t('panels.memoryDeleteDecisionTitle')}
+          description={
+            <>
+              <span className="mb-2 line-clamp-3 wrap-anywhere">“{deleting.summary ?? deleting.text}”</span>
+              {t('panels.memoryDeleteDecisionHint')}
+            </>
+          }
+          confirmLabel={t('panels.memoryDeleteDecision')}
+          destructive
+          onConfirm={() => {
+            void api.deleteDecision(canvasId, deleting.id).catch(noticeFailure(t('panels.memoryDeleteDecisionFailed')))
+          }}
+        />
+      )}
+
       {openGuide !== null && (
         <GuideModal canvasId={canvasId} name={openGuide || null} onClose={() => setOpenGuide(null)} />
       )}
-      {openRef !== null && (
-        <RefModal
-          canvasId={canvasId}
-          reference={references.find((r) => r.id === openRef) ?? null}
-          onClose={() => setOpenRef(null)}
-        />
-      )}
     </PanelBody>
-  )
-}
-
-/** Live thumbnail of a pinned reference: its snapshotted HTML, scaled down. */
-function RefThumb({ reference }: { reference: MemoryReference }) {
-  const w = 264 // panel content width
-  const scale = w / reference.width
-  return (
-    <span
-      className="block w-full overflow-hidden rounded-[8px] border border-line bg-surface"
-      style={{ height: Math.min(reference.height * scale, 150) }}
-    >
-      <iframe
-        className="pointer-events-none origin-top-left border-0"
-        title={reference.title}
-        srcDoc={reference.html}
-        sandbox=""
-        tabIndex={-1}
-        style={{ width: reference.width, height: reference.height, transform: `scale(${scale})` }}
-      />
-    </span>
-  )
-}
-
-/** One pinned reference in a modal: full-size preview + unpin. */
-function RefModal({
-  canvasId,
-  reference,
-  onClose,
-}: {
-  canvasId: string
-  reference: MemoryReference | null
-  onClose: () => void
-}) {
-  const readOnly = useStore((s) => !canEditOpenCanvas(s))
-  const t = useT()
-  if (!reference) {
-    return (
-      <Modal size="xl" onClose={onClose}>
-        <ModalTitle className="sr-only">{t('panels.memoryReference')}</ModalTitle>
-        <ModalLede>{t('panels.memoryReferenceGone')}</ModalLede>
-        <ModalActions>
-          <Button variant="ghost" onClick={onClose}>
-            {t('common.close')}
-          </Button>
-        </ModalActions>
-      </Modal>
-    )
-  }
-  const w = Math.min(696, window.innerWidth - 110)
-  const scale = Math.min(1, w / reference.width)
-  return (
-    <Modal size="xl" onClose={onClose}>
-      <>
-        <div className={modalHead}>
-          <ModalTitle>{reference.title}</ModalTitle>
-          <Badge tone="outline" className="rounded-full px-2 py-px">
-            {Math.round(reference.width)}×{Math.round(reference.height)}
-          </Badge>
-        </div>
-        <div className={meta}>
-          {t('panels.memoryPinnedBy', {
-            name: reference.pinnedBy,
-            date: new Date(reference.pinnedAt).toLocaleString(getLocale()),
-          })}
-        </div>
-        <div
-          className="mt-3.5 overflow-auto rounded-[12px] border border-line bg-surface"
-          style={{ height: Math.min(reference.height * scale, window.innerHeight * 0.55) }}
-        >
-          <iframe
-            className="pointer-events-none origin-top-left border-0"
-            title={reference.title}
-            srcDoc={reference.html}
-            sandbox=""
-            tabIndex={-1}
-            style={{ width: reference.width, height: reference.height, transform: `scale(${scale})` }}
-          />
-        </div>
-        <ModalActions>
-          {!readOnly && (
-            <Button
-              variant="ghost"
-              onClick={() => {
-                api.unpinReference(canvasId, reference.id).catch(console.error)
-                onClose()
-              }}
-            >
-              {t('panels.memoryUnpin')}
-            </Button>
-          )}
-          <ModalSpacer />
-          <Button variant="ghost" onClick={onClose}>
-            {t('common.close')}
-          </Button>
-        </ModalActions>
-      </>
-    </Modal>
   )
 }
 
@@ -329,7 +267,7 @@ function GuideModal({ canvasId, name, onClose }: { canvasId: string; name: strin
             <Input
               variant="well"
               inputSize="lg"
-              className="font-display font-extrabold md:text-[19px]"
+              className="font-display font-semibold desktop:text-heading"
               autoFocus={creating}
               placeholder={t('panels.memoryNamePlaceholder')}
               value={titleDraft}
@@ -341,7 +279,7 @@ function GuideModal({ canvasId, name, onClose }: { canvasId: string; name: strin
               {t('panels.memoryId')} {creating ? slugify(titleDraft) || '…' : doc?.name}
             </div>
             <Textarea
-              className="mt-3 min-h-[38dvh] resize-y rounded-[12px] bg-surface px-4 py-3.5 font-mono leading-[1.65] focus:ring-0 sm:min-h-[46vh] md:text-[12.5px]"
+              className="mt-3 min-h-[38dvh] resize-y rounded-card bg-surface px-4 py-3.5 font-mono leading-relaxed focus:ring-0 sm:min-h-[46vh] desktop:text-body"
               autoFocus={!creating}
               placeholder={t('panels.memoryRulePlaceholder')}
               value={draft}
@@ -523,7 +461,7 @@ function GuideHistory({
         </>
       ) : (
         <>
-          <div className="mt-3.5 overflow-hidden rounded-[12px] border border-line bg-surface">
+          <div className="mt-3.5 overflow-hidden rounded-card border border-line bg-surface">
             {versions?.length === 0 && <ModalLede>{t('panels.memoryNoVersions')}</ModalLede>}
             {(versions ?? []).map((v, i) => (
               <ListRow

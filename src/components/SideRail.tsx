@@ -1,27 +1,29 @@
 import type { CSSProperties } from 'react'
 import { canEditOpenCanvas, useStore, type PanelTab } from '../lib/store'
 import { useOpenThreadCount } from '../lib/comments'
-import { navigate } from '../App'
+import { navigate } from '../lib/navigate'
 import { cn } from '@/lib/utils'
 import { Tooltip } from './ui/tooltip'
 import { Toolbar, ToolbarButton, ToolbarControl, ToolbarDot } from './ui/toolbar'
-import { BookOpenIcon, CommentIcon, GearIcon, HelpIcon, PulseIcon, SlidersIcon, SparkIcon } from './ui/icons'
+import { offersFeedback, openFeedback } from '../lib/feedback'
+import { currentMe } from '../lib/me'
+import {
+  BookOpenIcon,
+  CommentIcon,
+  GearIcon,
+  HelpIcon,
+  MegaphoneIcon,
+  PulseIcon,
+  SlidersIcon,
+  SparkIcon,
+} from './ui/icons'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from './ui/dropdown-menu'
 import { openSupportChat } from '../lib/posthog'
-import { PresenceFace } from './PeerAvatars'
+import { AccountMenu } from './DashShell'
 import { useT } from '../lib/i18n'
 
-const island = 'pointer-events-auto absolute z-[38]'
-/* docked, both islands share one full-height column instead */
-const dockedIsland = 'rounded-none bg-transparent shadow-none'
-
-/** The right-hand icon islands, sitting just left of the open panels. The top
- *  island offers what is hidden: the Inspector for a selected frame, and one
- *  button per tab of the Agents panel (agents, comments, activity, memory),
- *  each opening the panel on that tab, with a live dot while an agent works or
- *  a message waits. Open panels close from their own header. The bottom
- *  island holds Settings, Help (docs, support chat) and you. Docked, the two
- *  share one column at full height, the second at its foot. */
+/** The Inspector shortcut sits above the Agents tabs. Each island disappears
+ *  when its panel opens. Account controls stay at the foot of the column. */
 export function SideRail({
   style,
   agentsOpen,
@@ -30,8 +32,6 @@ export function SideRail({
   inspectorAvailable,
   inspectTarget = 'frame',
   onToggleInspector,
-  me,
-  onRenameSelf,
   docked = false,
   guest = false,
 }: {
@@ -45,11 +45,9 @@ export function SideRail({
   inspectorOpen: boolean
   /** the properties slot has something to show: a frame, or the page itself */
   inspectorAvailable: boolean
-  /** what the slot would open: the selected frame, or the page's settings */
-  inspectTarget?: 'frame' | 'page'
+  /** what the slot would open: the picked element, the selected frame, or the page's settings */
+  inspectTarget?: 'element' | 'frame' | 'page'
   onToggleInspector: () => void
-  me: { name: string; image?: string; color: string }
-  onRenameSelf: () => void
 }) {
   const t = useT()
   const setPanelTab = useStore((s) => s.setPanelTab)
@@ -58,34 +56,45 @@ export function SideRail({
     onToggleAgents()
   }
   const showInspector = inspectorAvailable && !inspectorOpen
+  const showTabs = !agentsOpen && !guest
+  const island = cn('pointer-events-auto shrink-0', docked && 'rounded-none bg-transparent shadow-none')
 
-  const islandStyle = docked ? undefined : style
-  const islands = (
-    <>
-      {(showInspector || (!agentsOpen && !guest)) && (
+  return (
+    <div
+      className={cn(
+        'absolute inset-y-0 z-[38] flex flex-col items-center overflow-y-auto [scrollbar-width:none]',
+        docked
+          ? 'pointer-events-auto w-10 scroll-py-1.5 border-l border-line-soft bg-surface pb-3'
+          : 'pointer-events-none -mr-10 scroll-pt-4 scroll-pb-5 gap-2.5 px-10 pt-2.5 pb-3.5',
+      )}
+      style={style}
+    >
+      {showInspector && (
         <Toolbar
           aria-label={t('canvas.canvasPanels')}
           orientation="vertical"
-          className={docked ? dockedIsland : cn(island, 'top-2.5')}
-          style={islandStyle}
+          className={cn(island, docked && showTabs && 'border-b border-line-soft')}
         >
-          {showInspector && (
-            <ToolbarControl
-              label={inspectTarget === 'frame' ? t('canvas.inspectFrame') : t('canvas.pageSettings')}
-              onClick={onToggleInspector}
-            >
-              <SlidersIcon />
-            </ToolbarControl>
-          )}
-          {!agentsOpen && !guest && <PanelTabButtons onOpen={openTab} />}
+          <ToolbarControl
+            label={
+              inspectTarget === 'element'
+                ? t('canvas.inspectElement')
+                : inspectTarget === 'frame'
+                  ? t('canvas.inspectFrame')
+                  : t('canvas.pageSettings')
+            }
+            onClick={onToggleInspector}
+          >
+            <SlidersIcon />
+          </ToolbarControl>
         </Toolbar>
       )}
-      <Toolbar
-        aria-label={t('shell.account')}
-        orientation="vertical"
-        className={cn(docked ? cn(dockedIsland, 'mt-auto') : cn(island, 'bottom-3.5'), 'gap-1.5')}
-        style={islandStyle}
-      >
+      {showTabs && (
+        <Toolbar aria-label={t('canvas.canvasActivity')} orientation="vertical" className={island}>
+          <PanelTabButtons onOpen={openTab} />
+        </Toolbar>
+      )}
+      <Toolbar aria-label={t('shell.account')} orientation="vertical" className={cn(island, 'mt-auto gap-1.5')}>
         {!guest && (
           <ToolbarControl label={t('shell.settings')} onClick={() => navigate('/settings')}>
             <GearIcon />
@@ -111,37 +120,18 @@ export function SideRail({
             <DropdownMenuItem onSelect={() => openSupportChat()}>
               <CommentIcon /> {t('canvas.contactSupport')}
             </DropdownMenuItem>
+            {/* read when the menu opens, by which time /api/me has answered */}
+            {!guest && offersFeedback(currentMe()) && (
+              <DropdownMenuItem onSelect={openFeedback}>
+                <MegaphoneIcon /> {t('shell.sendFeedback')}
+              </DropdownMenuItem>
+            )}
           </DropdownMenuContent>
         </DropdownMenu>
-        {!guest && (
-          <Tooltip label={t('canvas.youAre', { name: me.name })} side="left">
-            <button
-              type="button"
-              aria-label={t('canvas.changeDisplayName')}
-              className="rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink-faint"
-              onClick={onRenameSelf}
-            >
-              <PresenceFace
-                name={me.name}
-                image={me.image}
-                color={me.color}
-                kind="user"
-                size={26}
-                className="text-[10px] shadow-none"
-              />
-            </button>
-          </Tooltip>
-        )}
+        {/* the same account menu the dashboard rail opens, rather than
+            jumping straight into renaming */}
+        {!guest && <AccountMenu face side="left" align="end" />}
       </Toolbar>
-    </>
-  )
-  if (!docked) return islands
-  return (
-    <div
-      className="pointer-events-auto absolute inset-y-0 z-[38] flex w-10 flex-col items-center border-l border-line-soft bg-surface pb-3"
-      style={style}
-    >
-      {islands}
     </div>
   )
 }
@@ -151,7 +141,7 @@ export function SideRail({
  *  agent works or a message waits. Someone who cannot edit gets comments
  *  only: the agents, the activity feed and memory are the editors' tools. The desktop island stacks them; on phones
  *  they run along the top-right corner as their own island. */
-export function PanelTabButtons({
+function PanelTabButtons({
   onOpen,
   tooltipSide = 'left',
 }: {
@@ -200,11 +190,12 @@ export function PanelTabButtons({
   )
 }
 
-/** The phone-sized island of those buttons, in the top-right corner under the bar. */
+/** The phone's island of those buttons, in the top-right corner under the bar:
+ *  36px, the height of the bar's pills and of Getting started beside it. */
 export function MobilePanelTabs({ onOpen }: { onOpen: (tab: PanelTab) => void }) {
   const t = useT()
   return (
-    <Toolbar aria-label={t('canvas.canvasPanels')} className={cn(island, 'top-2 right-2')}>
+    <Toolbar aria-label={t('canvas.canvasPanels')} className="pointer-events-auto absolute top-2 right-2 z-[38] p-1">
       <PanelTabButtons onOpen={onOpen} tooltipSide="bottom" />
     </Toolbar>
   )

@@ -1,10 +1,10 @@
 import { backgroundTone, pageBackground } from '../../shared/pageBackground'
 import { canvasPages } from '../../shared/pages'
-import type { Canvas } from '../../shared/types'
+import type { ClientCanvas } from '../../shared/types'
 import { useStore } from './store'
 import { getTheme, resolveTheme, useTheme, type ResolvedTheme } from './theme'
 
-/** What the canvas behind a page's frames looks like: its own colour when
+/** What the canvas behind a page's frames looks like: its own color when
  *  the page has one, else the theme paper; and whether light or dark ink
  *  reads on it. */
 export interface Paper {
@@ -13,7 +13,7 @@ export interface Paper {
 }
 
 export function paperOf(
-  canvas: Pick<Canvas, 'id' | 'pages'> | null,
+  canvas: Pick<ClientCanvas, 'id' | 'pages'> | null,
   pageId: string | null,
   theme: ResolvedTheme,
 ): Paper {
@@ -22,12 +22,16 @@ export function paperOf(
   return { background, tone: background ? backgroundTone(background) : theme }
 }
 
-/** The paper of the page being viewed, following the theme and the page. */
+/** The paper of the page being viewed, following the theme and the page. It
+ *  reads only the page's color, so an edit to a frame does not draw it again. */
 export function usePaper(): Paper {
-  const canvas = useStore((s) => s.canvas)
-  const activePageId = useStore((s) => s.activePageId)
   const { resolved } = useTheme()
-  return paperOf(canvas, activePageId, resolved)
+  const background = useStore((s) => {
+    const preview = s.pageBackgroundPreview
+    if (preview && preview.canvasId === s.canvas?.id && preview.pageId === s.activePageId) return preview.color
+    return paperOf(s.canvas, s.activePageId, resolved).background
+  })
+  return { background, tone: background ? backgroundTone(background) : resolved }
 }
 
 /** The paper of one page of the open canvas, read once (a save queued now

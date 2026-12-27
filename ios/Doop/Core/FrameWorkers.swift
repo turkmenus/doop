@@ -4,14 +4,17 @@ import Foundation
 public struct FrameStream: Equatable {
     public var name: String
     public var color: String
+    /// When the stream began (ms), so the newest of an agent's streams can be told apart.
+    public var since: Double
 
-    public init(name: String, color: String) {
+    public init(name: String, color: String, since: Double = 0) {
         self.name = name
         self.color = color
+        self.since = since
     }
 }
 
-/// An agent shown at work on a frame: its name and colour, and whether it is
+/// An agent shown at work on a frame: its name and color, and whether it is
 /// streaming a design into the frame right now or has the frame open.
 public struct FrameWorker: Equatable {
     public var name: String

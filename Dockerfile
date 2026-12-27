@@ -1,9 +1,10 @@
 # ---- build the client ----
-FROM oven/bun:1 AS build
+FROM oven/bun:1.4.5 AS build
 WORKDIR /app
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile
 COPY . .
+RUN bun scripts/register-addons.mjs
 
 # Vite inlines these at build time, so they must be present *here*, not at
 # runtime — without them the bundle ships with analytics silently disabled.
@@ -24,15 +25,15 @@ RUN bun run build
 # ---- runtime dependencies ----
 # Installed by bun, but into a plain node_modules the Node runtime below reads
 # directly — bun is the package manager here, not the runtime.
-FROM oven/bun:1 AS deps
+FROM oven/bun:1.4.5 AS deps
 WORKDIR /app
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --production
 
 # ---- runtime ----
-# Node, not bun: the server runs under tsx, and puppeteer-core, PGlite and ws
+# Node, not bun: the server runs on Node, and puppeteer-core, PGlite and ws
 # are exercised on Node in CI and in every dev session.
-FROM node:22-slim
+FROM node:26.15.1-slim
 WORKDIR /app
 
 # Chromium for get_frame_screenshot (puppeteer-core drives the system browser).
@@ -42,7 +43,7 @@ WORKDIR /app
 # as empty boxes and ↗ as an emoji), Noto Color Emoji for emoji.
 RUN apt-get update \
   && apt-get install -y --no-install-recommends chromium \
-    fonts-liberation fonts-dejavu-core fonts-noto-color-emoji \
+    fonts-liberation fonts-dejavu-core fonts-noto-color-emoji ghostscript \
   && rm -rf /var/lib/apt/lists/*
 
 ENV NODE_ENV=production \
@@ -53,13 +54,15 @@ ENV NODE_ENV=production \
 COPY package.json ./
 COPY --from=deps /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
-COPY server ./server
-COPY shared ./shared
+COPY --from=build /app/server ./server
+COPY --from=build /app/shared ./shared
+COPY generated ./generated
 
 RUN mkdir -p /app/data
 VOLUME ["/app/data"]
 
 EXPOSE 4400
 HEALTHCHECK --interval=30s --timeout=5s CMD node -e "fetch('http://localhost:'+process.env.PORT+'/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
-# the installed binary rather than npx: npm is not what resolves packages here
-CMD ["node_modules/.bin/tsx", "server/index.ts"]
+# Node runs the TypeScript source itself (type stripping); no loader, no wrapper process,
+# so `docker stop` signals the server directly and it flushes its writes before exiting
+CMD ["node", "server/index.ts"]

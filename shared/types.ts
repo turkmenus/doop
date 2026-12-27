@@ -1,10 +1,14 @@
+import type { ViewMode, ViewRequest } from './frameViews.ts'
+import type { PrintColor } from './printColors.ts'
 import type { AgentBrand } from './agentBrand.ts'
 import type { BillingInterval, WorkspaceStatus } from './billing.ts'
 import type { CanvasRole, LinkAccess } from './canvasRole.ts'
-import type { ComponentDef } from './components.ts'
+import type { ApprovalPolicy, PersonalCanvasPolicy } from './folders.ts'
+import type { ComponentDef, WireComponentDef } from './components.ts'
 import type { AgentRole } from './agents.ts'
 import type { DesignToken } from './designTokens.ts'
 import type { RunnerPick } from './agentRunner.ts'
+import type { FrameStatus, FrameStatusCategory } from './frameStatuses.ts'
 
 export interface Frame {
   id: string
@@ -36,17 +40,36 @@ export interface Frame {
   /** Degrees clockwise about the frame's centre (shared/frameRotation.ts);
    *  `x`/`y`/`width`/`height` stay the unrotated box. Unset is 0. */
   rotation?: number
-  /** Human sign-off for implementation. Missing/null means draft. Design
-   * edits retain the attribution but change the status to needs_review. */
+  /** The frame's status (shared/frameStatuses.ts) and who set it. Missing/null
+   * means the first draft status. A design edit moves a signed-off frame
+   * (approved or done) to the first review status, keeping the attribution. */
   approval?: FrameApproval | null
+  /** When the server last rendered this frame again without a write of it: a component it
+   *  uses changed its markup, which the frame stores only a reference to, so `html` moved
+   *  and `updatedAt` did not. Of two copies with the same `updatedAt`, the one with the
+   *  greater `rendered` is the newer rendering. In memory and on the wire only. */
+  rendered?: number
 }
 
 export interface FrameApproval {
-  status: 'ready_for_dev' | 'needs_review'
+  /** The pre-statuses reading, kept for older clients and agents:
+   *  ready_for_dev for a signed-off category (approved, done), needs_review
+   *  for review, draft for a draft status other than the first. */
+  status: 'ready_for_dev' | 'needs_review' | 'draft'
+  /** the workspace status the frame is in (FrameStatus.id); unset on records
+   *  from before statuses and after an edit reopened a sign-off */
+  statusId?: string
+  /** the status's category; unset on records from before statuses */
+  category?: FrameStatusCategory
+  /** a design edit moved the frame out of a sign-off; the attribution is the
+   *  sign-off it lost */
+  reopened?: boolean
+  /** who set the status (for a sign-off, who approved) */
   approvedBy: string
   approvedByUserId: string
+  /** when the status was set */
   approvedAt: number
-  /** The frame revision the person reviewed before approving. */
+  /** The frame revision the person saw when they set the status. */
   approvedFrameUpdatedAt: number
   /** The agent that set this approval on the person's behalf, when an agent did. */
   approvedVia?: string
@@ -80,11 +103,18 @@ export interface CanvasMeta {
   shared?: boolean
   /** the shared workspace it lives in; unset = a personal canvas */
   workspaceId?: string
+  /** the workspace folder it is filed in; unset = the workspace's top level */
+  folderId?: string
   createdAt: number
   updatedAt: number
+  /** how many frames it has; the web app no longer shows it, the shipped
+   *  iOS and Android apps still read it (required on iOS) */
   frameCount: number
-  /** most recently updated frame — render /i/<id>.jpg for a canvas preview */
+  /** the frame to preview the canvas by — render /i/<id>.jpg; the picked
+   *  thumbnail, else the first suitable frame (shared/canvasPreview.ts) */
   previewFrameId?: string
+  /** Show a wide banner in full on the dashboard. */
+  fitPreview?: boolean
   /** agents that have worked on this canvas (most recent first) */
   agents?: { name: string; owner?: string; lastAt?: number }[]
   /** the owner first, then everyone invited — the home tile's avatar stack;
@@ -107,15 +137,6 @@ export function isCommunityCategory(value: unknown): value is CommunityCategory 
   return typeof value === 'string' && (COMMUNITY_CATEGORIES as readonly string[]).includes(value)
 }
 
-export const COMMUNITY_CATEGORY_LABELS: Record<CommunityCategory, string> = {
-  website: 'Websites',
-  app: 'Web apps',
-  dashboard: 'Dashboards',
-  mobile: 'Mobile',
-  marketing: 'Marketing',
-  other: 'Other',
-}
-
 /** One gallery card: what the community sees of a published canvas.
  *  Frames are listed by id and size only — previews render through the
  *  public /i/ image pipeline, the HTML never leaves the owner's canvas. */
@@ -134,11 +155,13 @@ export interface CommunityItem {
 export interface CanvasPageInfo {
   id: string
   name: string
+  /** The Figma page whose coordinates this page uses across import requests. */
+  figmaSource?: { fileKey: string; pageId: string }
   /** the frame this page's prototype flow starts on (shared/prototype.ts).
    *  Set only through the flow-start route or MCP tool; page-list saves keep
    *  whatever the server already has. */
   startFrameId?: string
-  /** the page's own canvas colour (`#rrggbb`, shared/pageBackground.ts),
+  /** the page's own canvas color (`#rrggbb`, shared/pageBackground.ts),
    *  shown in place of the viewer's theme paper. Set only through the
    *  background route or MCP tool; page-list saves keep it, as they keep
    *  the flow start. */
@@ -159,6 +182,18 @@ export interface Canvas {
   id: string
   name: string
   ownerId?: string
+  /** 'actor': its frames, components, their revisions and its tokens live in its canvas
+   *  actor and nowhere else (made by an owner with the canvas-actors flag,
+   *  server/actorFrames.ts); the server reads its content from there when the canvas is first
+   *  needed (server/canvasContent.ts). Unset: the database keeps them. */
+  frameStore?: 'actor'
+  /** the frame someone picked as the canvas's thumbnail ("Set as thumbnail");
+   *  unset = none picked, the default rule applies (shared/canvasPreview.ts) */
+  thumbnailFrameId?: string
+  /** the frame dashboards preview, worked out by the server whenever the
+   *  canvas is loaded and changes (shared/canvasPreview.ts); '' = worked out,
+   *  nothing to show; unset = not worked out yet */
+  previewFrameId?: string
   /** what the share link grants people who are not the owner or invited:
    *  'view', 'comment' or 'edit', or 'none' (private — the default; unset
    *  means 'none'). See shared/canvasRole.ts. */
@@ -166,6 +201,9 @@ export interface Canvas {
   /** the caller's own role, set on the copy a canvas GET or a room `init`
    *  hands one person; never stored */
   role?: CanvasRole
+  /** may the caller mark this canvas's frames approved (server/access.ts
+   *  `canApproveCanvas`); set beside `role`, never stored */
+  approver?: boolean
   /** on a canvas that publishes a workspace library, the page its component
    *  mains are on, where a link naming no page opens (shared/pages.ts). Set on
    *  the copy a canvas GET or a room `init` hands out; never stored */
@@ -176,14 +214,24 @@ export interface Canvas {
    *  a canvas GET or a room `init` hands out; never stored. Unset reads as the
    *  built-in team as it ships */
   team?: AgentRole[]
+  /** the frame statuses its workspace defines (the defaults on a personal
+   *  canvas). Set on the copy a canvas GET or a room `init` hands out; never
+   *  stored. Unset reads as the defaults */
+  frameStatuses?: FrameStatus[]
   /** user ids invited to collaborate (the owner is not listed) */
   memberIds?: string[]
+  /** the invites that grant less than edit, by user id; an invited member
+   *  missing here edits */
+  memberRoles?: Record<string, Exclude<CanvasRole, 'edit'>>
   /** reusable designs on this canvas; unset = none. See shared/components.ts. */
   components?: ComponentDef[]
   /** the shared workspace this canvas belongs to — every workspace member
    *  can open it, on top of the owner and invited members. Unset = the
    *  owner's personal space. */
   workspaceId?: string
+  /** the folder of its workspace it is filed in (shared/folders.ts); unset =
+   *  the workspace's top level, which every member edits */
+  folderId?: string
   /** set while the owner lists this canvas in the community gallery. The
    *  gallery shows previews and hands out copies — it never opens the
    *  canvas itself, so publishing does not change who can edit it. */
@@ -200,19 +248,21 @@ export interface Canvas {
   pages?: CanvasPageInfo[]
   /** ruler guides of every page, each tagged with its page */
   guides?: CanvasGuide[]
+  /** the print color map: design colors that print with exact inks (shared/printColors.ts) */
+  printColors?: PrintColor[]
   /** named design docs (brand rules, style recipes) every actor on the canvas follows */
   guidelines?: GuidelineDoc[]
+  /** All sources of new Memory decisions are enabled unless explicitly switched off. */
+  decisionCaptureEnabled?: boolean
   /** design tokens (shared/designTokens.ts): the CSS custom properties frames use as var(--name) */
   tokens?: DesignToken[]
   /** the token themes (light, dark, …) in display order; a token may carry a value per theme */
   tokenThemes?: string[]
-  /** frames pinned to Memory as style exemplars — HTML snapshotted at pin time */
-  references?: MemoryReference[]
 }
 
 /* ---- workspaces ---- */
 
-export const WORKSPACE_ROLES = ['owner', 'admin', 'member'] as const
+const WORKSPACE_ROLES = ['owner', 'admin', 'member'] as const
 export type WorkspaceRole = (typeof WORKSPACE_ROLES)[number]
 
 export function isWorkspaceRole(value: unknown): value is WorkspaceRole {
@@ -221,11 +271,21 @@ export function isWorkspaceRole(value: unknown): value is WorkspaceRole {
 
 /** Who may publish to a workspace's component library: everyone who can edit
  *  the library canvas, or the workspace's owner and admins only. */
-export const LIBRARY_PUBLISH_POLICIES = ['everyone', 'admins'] as const
+const LIBRARY_PUBLISH_POLICIES = ['everyone', 'admins'] as const
 export type LibraryPublishPolicy = (typeof LIBRARY_PUBLISH_POLICIES)[number]
 
 export function isLibraryPublishPolicy(value: unknown): value is LibraryPublishPolicy {
   return LIBRARY_PUBLISH_POLICIES.includes(value as LibraryPublishPolicy)
+}
+
+/** Whether a workspace's canvases may be shared beyond the team: a share link
+ *  for anyone ("Anyone with the link can…") and a Community gallery listing.
+ *  'off' keeps every canvas in it to the owner, invited people and members. */
+const LINK_SHARING_POLICIES = ['allowed', 'off'] as const
+export type LinkSharingPolicy = (typeof LINK_SHARING_POLICIES)[number]
+
+export function isLinkSharingPolicy(value: unknown): value is LinkSharingPolicy {
+  return LINK_SHARING_POLICIES.includes(value as LinkSharingPolicy)
 }
 
 /** A workspace as the dashboard lists it — for one viewer, hence `role`. */
@@ -252,6 +312,16 @@ export interface WorkspaceSummary {
   cancelAtPeriodEnd: boolean
   /** who may publish to its component library */
   libraryPublish: LibraryPublishPolicy
+  /** may its canvases be shared by link or listed in the Community gallery */
+  linkSharing: LinkSharingPolicy
+  /** its frame statuses (the defaults until an admin changes them) */
+  frameStatuses: FrameStatus[]
+  /** an admin has changed them: false while it uses the defaults */
+  frameStatusesCustom: boolean
+  /** who may mark frames approved in it */
+  approvals: ApprovalPolicy
+  /** may its members keep canvases in their personal space */
+  personalCanvases: PersonalCanvasPolicy
   createdAt: number
   updatedAt: number
 }
@@ -288,21 +358,6 @@ export interface WorkspaceDetail extends WorkspaceSummary {
 }
 
 /* ---- design memory ---- */
-
-/** A frame pinned to Memory as a style reference: "more like this one".
- *  The HTML is snapshotted at pin time, so later edits to (or deletion of)
- *  the frame never change what the exemplar shows. */
-export interface MemoryReference {
-  id: string
-  /** the frame it was pinned from; the frame may no longer exist */
-  frameId: string
-  title: string
-  html: string
-  width: number
-  height: number
-  pinnedBy: string
-  pinnedAt: number
-}
 
 /** A resolved design decision, captured automatically when an agent addresses
  *  human feedback or an @agent element comment gets resolved. Raw material
@@ -375,6 +430,9 @@ export interface Actor {
   owner?: string
   /** for agents: the product it reads as (shared/agentBrand.ts) */
   brand?: AgentBrand
+  /** for agents: who this agent is, when its name is not enough
+   *  (shared/agentIdentity.ts). Unset, the name is the identity. */
+  agentKey?: string
 }
 
 export interface Presence {
@@ -397,6 +455,8 @@ export interface Presence {
   owner?: string
   /** for agents: the product it reads as, from its MCP client (shared/agentBrand.ts) */
   brand?: AgentBrand
+  /** for agents: who this agent is (shared/agentIdentity.ts); unset, its name */
+  agentKey?: string
 }
 
 /** A unit of work an agent announced via set_status. A new status completes the previous task.
@@ -406,6 +466,9 @@ export interface AgentTask {
   id: string
   /** empty string while a queued card waits for an agent */
   agentName: string
+  /** the agent's identity when its name is not enough (shared/agentIdentity.ts):
+   *  two outside agents may share a name. Unset, the name is the identity. */
+  agentKey?: string
   /** whose token the agent connected with */
   owner?: string
   color: string
@@ -414,6 +477,9 @@ export interface AgentTask {
   endedAt?: number
   /** inferred by the server from frame edits (agent never called set_status) */
   auto?: boolean
+  /** a job with countable steps (an import): how far along it is. Live only
+   *  — not persisted; a task whose server died mid-job is closed on expiry */
+  progress?: { done: number; total: number }
   /** when the run this status belongs to began: carried from each status to
    *  the next, so the Live Activity's start survives the task log's trim.
    *  Live only — after a restart the start is rebuilt from the retained log */
@@ -432,6 +498,8 @@ export interface AgentTask {
   /** board cards: the closing words of the latest agent run that worked on
    *  the card — what the Agents tab's chat shows as the agent's answer */
   reply?: string
+  /** the model that run ran on, as its label reads ("ChatGPT (gpt-6.2, medium effort)") */
+  ranOn?: string
   /** board cards: ordered agent-role ids the card walks through, one at a time.
    *  Absent on status tasks and on cards queued before pipelines existed. */
   pipeline?: string[]
@@ -439,8 +507,7 @@ export interface AgentTask {
   attachments?: string[]
   /** index into pipeline of the stage that is queued or running right now */
   stage?: number
-  /** board cards: the frame (and optionally the element inside it) the human
-   *  had selected when they asked — the agent edits that in place */
+  /** The frames or elements selected when this card was queued. */
   scope?: CardScope
   /** structured board cards the resident runner dispatches on, instead of
    *  handing the title to the chat agent. Absent on prompt cards. */
@@ -451,10 +518,15 @@ export interface AgentTask {
   runner?: RunnerPick
 }
 
-export interface CardScope {
+export interface CardTarget {
   frameId: string
-  /** element selector inside the frame (frameRuntime cssPath); absent = whole frame */
+  /** element selector inside the frame (cssPath in src/frame-runtime/geometry.ts); absent = whole frame */
   selector?: string
+}
+
+/** The primary target stays at the top level for saved cards and older clients. */
+export interface CardScope extends CardTarget {
+  additionalTargets?: CardTarget[]
 }
 
 export type RepoCardKind = 'sketch' | 'design-system'
@@ -478,7 +550,19 @@ export interface RepoCardPayload {
   importId: string
   /** the screen to sketch — absent on a design-system card */
   screen?: RepoScreenRef
+  /** queued for the requester's own MCP agent (Claude Code, Codex…) because
+   *  they have no Doop Agent plan: the resident never claims it, an MCP agent
+   *  takes it with take_repo_cards */
+  outside?: true
 }
+
+/** Who carries out a repo import's cards: the Doop Agent on a model account,
+ *  the Claude Plan or a CLI agent on the person's desktop, or their own MCP agent (`client`
+ *  is its OAuth application's name, for opening it with a prompt). */
+export type GithubImportRunner =
+  | { kind: 'doop' }
+  | { kind: 'plan'; online: boolean }
+  | { kind: 'agent'; client?: string }
 
 /** Human feedback left on an agent task: an open request on the canvas that ANY
  *  agent can pick up — delivered inside the next identified agent tool result. */
@@ -488,6 +572,10 @@ export interface TaskFeedback {
   canvasId: string
   /** whose work the feedback is about (the task's agent), not who must handle it */
   agentName: string
+  /** that agent's identity (shared/agentIdentity.ts), which gets first pick
+   *  for a minute (OWNER_FIRST_MS). Not stored: after a restart nobody is
+   *  still at work to wait for. */
+  agentKey?: string
   /** the resident agent this is routed to; unset = open to any agent */
   targetAgent?: string
   from: string
@@ -512,6 +600,8 @@ export interface TaskFeedback {
   failureReason?: string
   /** the closing words of the agent run that handled it */
   reply?: string
+  /** the model that run ran on */
+  ranOn?: string
 }
 
 /** A comment pinned to a specific element inside a frame, to a frame as a
@@ -543,6 +633,9 @@ export interface ElementComment {
   from: string
   /** account id of the human who left it — decides which model credential runs it */
   fromUserId?: string
+  /** MCP replies carry their payer's account id too. Older rows lack this distinction. */
+  authorKind?: ActorKind
+  editedAt?: number
   text: string
   at: number
   /** true when the text @mentions a resident agent — that agent picks it up */
@@ -560,6 +653,9 @@ export interface ElementComment {
    *  root's anchor and are listed under its pin instead of getting their own */
   parentId?: string
 }
+
+/** how many of a canvas's newest activity lines its Activity tab shows */
+export const ACTIVITY_SHOWN = 100
 
 export interface ActivityItem {
   id: string
@@ -583,8 +679,69 @@ export interface PeerViewport {
 
 /* ---- websocket protocol ---- */
 
+/** A frame as the room sends it: without `html` when the receiver has not
+ *  loaded the frame's page. Its metadata (page, box, name, version) is current
+ *  either way; the page's HTML comes with `page:load`. */
+export type WireFrame = Omit<Frame, 'html'> & { html?: string }
+
+/** A canvas as `init` sends it: every frame's metadata, HTML only for the
+ *  frames on the pages in `loadedPageIds`, and its components without their
+ *  earlier revisions. */
+export type WireCanvas = Omit<Canvas, 'frames' | 'components'> & {
+  frames: WireFrame[]
+  propertyWriter?: 'actor' | 'server'
+  components?: WireComponentDef[]
+}
+
+/** A canvas as a REST response hands it to a browser: whole frames, components
+ *  without their earlier revisions. */
+export type ClientCanvas = Omit<Canvas, 'components'> & {
+  components?: WireComponentDef[]
+  propertyWriter?: 'actor' | 'server'
+}
+
 export type ClientMessage =
-  | { type: 'join'; canvasId: string; clientId: string; name: string; kind: ActorKind }
+  /** `pagesOnDemand`: the browser reads pages as it opens them (`page:load`),
+   *  so the server sends the HTML of the page the canvas opens on alone: the
+   *  page of `frameId` (a frame the URL links), else `pageId` (the page the
+   *  browser shows on a rejoin, or the URL names), else the default
+   *  (shared/pages.ts openingPageId). A join without it (the native apps, a tab
+   *  on an older bundle) is sent the whole canvas, as before. */
+  | {
+      type: 'join'
+      canvasId: string
+      clientId: string
+      name: string
+      kind: ActorKind
+      /** Signed-in view clients fetch HTML separately in viewport order. */
+      frameViews?: {
+        mode: ViewRequest['mode']
+        version: number
+        /** For older servers that can store expanded frames: keep the previous room protocol
+         *  on one that does. This server does not read it. */
+        ifEnabled?: boolean
+      }
+      pagesOnDemand?: boolean
+      /** the browser composes each frame's document itself from the canvas's tokens
+       *  and components (shared/frameCompose.ts), so it is sent frames' source. A join
+       *  without it is sent every frame composed, and sent it again when the tokens or
+       *  a component's stylesheet change */
+      composesFrames?: boolean
+      /** the browser reads frames' HTML from the canvas's actor itself (src/lib/actorReads.ts,
+       *  .context/plans/actor-owns-writes.md step 7a). On a canvas kept in an actor, a
+       *  signed-in browser that composes and reads pages on demand is then sent frames'
+       *  metadata alone (and the HTML of a frame mid-stream on a page it shows); `init` says
+       *  whether it was taken (`actorReads`). Anywhere else it changes nothing */
+      actorReads?: boolean
+      pageId?: string
+      frameId?: string
+    }
+  /** the browser opens a page whose frames' HTML it does not hold (or holds stale) */
+  | { type: 'page:load'; pageId: string }
+  /** the pages the browser shows (the editor's page, a prototype's screens):
+   *  their HTML stays in memory while it does. A page read with `page:load`
+   *  and not shown (an export, an undo) is left to go idle */
+  | { type: 'pages:shown'; pageIds: string[] }
   | { type: 'cursor'; x: number; y: number }
   | { type: 'viewport'; viewport: PeerViewport }
   | { type: 'editing'; frameId: string | null }
@@ -593,7 +750,14 @@ export type ClientMessage =
 export type ServerMessage =
   | {
       type: 'init'
-      canvas: Canvas
+      canvas: WireCanvas
+      /** the pages whose frames carry their HTML in `canvas`: the page it opens
+       *  on. A server from before page loading leaves it out: every page, then */
+      loadedPageIds?: string[]
+      frameViews?: { mode: ViewMode; version: 1 }
+      /** the join's `actorReads` was taken: this browser reads frames' HTML from the canvas's
+       *  actor, and the room sends it frames without their HTML (but a stream's) */
+      actorReads?: true
       presences: Presence[]
       activity: ActivityItem[]
       tasks: AgentTask[]
@@ -606,7 +770,7 @@ export type ServerMessage =
       serverBuild: string
     }
   /** the share link changed: the receiver's role on this canvas now */
-  | { type: 'role'; role: CanvasRole }
+  | { type: 'role'; role: CanvasRole; approver: boolean }
   | { type: 'presence:join'; presence: Presence }
   | { type: 'presence:leave'; clientId: string }
   | { type: 'cursor'; clientId: string; x: number; y: number }
@@ -626,29 +790,49 @@ export type ServerMessage =
       height: number
       rotation?: number
     }
-  | { type: 'frame:created'; frame: Frame; actor: Actor }
-  | { type: 'frame:updated'; frame: Frame; actor: Actor }
+  /** a page's frames, HTML included, answering `page:load`; from now on the
+   *  room sends this page's frames to this browser with their HTML */
+  | { type: 'page:frames'; pageId: string; frames: Frame[] }
+  /** the page could not be read (its storage is away for now): ask again later */
+  | { type: 'page:failed'; pageId: string }
+  /** the server let the page's frame HTML go: this browser's copy is no longer
+   *  kept current, so it reads the page again (`page:load`) before it shows it */
+  | { type: 'page:dropped'; pageId: string }
+  | { type: 'frame:created'; frame: WireFrame; actor: Actor }
+  /** `rerender`: the frame was not written. A component it uses changed its markup and the
+   *  server rendered it again (`frame.rendered` moved, `updatedAt` did not) */
+  | { type: 'frame:updated'; frame: WireFrame; actor: Actor; rerender?: true }
   | { type: 'frame:deleted'; frameId: string; actor: Actor }
   | { type: 'frame:streaming'; frameId: string; active: boolean; actor: Actor }
   | { type: 'canvas:renamed'; name: string; actor: Actor }
+  /** the workspace's admins switched link sharing off: the canvas is private
+   *  and out of the Community gallery (an owner's Share modal follows) */
+  | { type: 'canvas:sharing-closed' }
+  | { type: 'canvas:thumbnail'; frameId: string | null; actor: Actor }
   | { type: 'canvas:pages'; pages: CanvasPageInfo[]; actor: Actor }
   /** a ruler guide was added or moved (guide set) or removed (null) */
   | { type: 'guide'; id: string; guide: CanvasGuide | null; actor: Actor }
+  /** the canvas's print color map changed: the whole map after the change */
+  | { type: 'canvas:print-colors'; printColors: PrintColor[]; actor: Actor }
+  /** Composed page readers should refresh their active views. */
+  | { type: 'views:invalidate'; componentId?: string }
   /** a component changed, or was deleted (`component` null) */
-  | { type: 'component'; id: string; component: ComponentDef | null; actor: Actor }
+  | { type: 'component'; id: string; component: WireComponentDef | null; actor: Actor }
   /** a workspace library this canvas can use published or withdrew components:
    *  what the Components panel offers, and which updates wait, should be read again */
   | { type: 'library'; actor: Actor }
   /** the canvas's team changed (shared/customAgents.ts): the whole new one */
   | { type: 'team'; team: AgentRole[] }
+  /** the canvas's workspace changed its frame statuses, or the canvas moved */
+  | { type: 'frame-statuses'; statuses: FrameStatus[] }
   /** a style-guide doc was written, moved (doc set) or deleted (doc null) */
   | { type: 'guidelines'; name: string; doc: GuidelineDoc | null; actor: Actor }
   /** the canvas's design tokens changed: the whole list after the change */
   | { type: 'tokens'; tokens: DesignToken[]; themes: string[]; actor: Actor }
-  /** a frame was pinned to (reference set) or unpinned from (null) Memory */
-  | { type: 'reference'; id: string; reference: MemoryReference | null; actor: Actor }
   /** a design decision was captured into Memory */
   | { type: 'decision'; decision: DesignDecision }
+  | { type: 'decision:deleted'; id: string }
+  | { type: 'decision:capture'; enabled: boolean }
   /** the distiller proposed a rule, or a proposal was accepted/dismissed */
   | { type: 'proposal'; proposal: MemoryProposal }
   /** an uploaded image got its description for agents (shared/imageDescriptions.ts) */
@@ -656,7 +840,7 @@ export type ServerMessage =
   | { type: 'canvas:deleted' }
   | { type: 'activity'; item: ActivityItem }
 
-export const CURSOR_PALETTE = [
+const CURSOR_PALETTE = [
   '#2743EE', // cursor blue — the brand accent leads
   '#0E9F6E', // green
   '#8B5CF6', // violet

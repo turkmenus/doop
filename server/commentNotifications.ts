@@ -1,7 +1,7 @@
 import * as actions from './actions.ts'
 import { store } from './store.ts'
 import { workspaceMemberIds } from './workspaces.ts'
-import { canAccessCanvas } from './access.ts'
+import { canAccessCanvas, durableHolders, readersOf } from './access.ts'
 import { mailerConfigured, sendMail } from './mailer.ts'
 import { mailableForComments, type Mailable } from './notificationPrefs.ts'
 import { commentLink, settingsLink } from './links.ts'
@@ -23,6 +23,8 @@ import type { ActorKind, Canvas, ElementComment } from '../shared/types.ts'
  * recipient's mail for a canvas is held for COALESCE_MS and sent as one
  * message. Held mail is in memory only — a restart during the window drops
  * it, which is acceptable for a courtesy email and keeps this state-free.
+ *
+ * Someone a comment @mentions is told at once instead (tellMentioned).
  *
  * Requires SMTP (server/mailer.ts). Without it nothing is queued: an email
  * nobody receives is not worth logging on every comment.
@@ -46,15 +48,21 @@ interface Batch {
 
 const batches = new Map<string, Batch>() // `${userId}\n${canvasId}`
 
-/** User ids a comment is news to. Pure given the in-memory canvas and thread. */
-export function recipientsFor(canvas: Canvas, comment: ElementComment, actorKind: ActorKind): string[] {
-  const ids = new Set<string>()
-  if (canvas.ownerId) ids.add(canvas.ownerId)
-  for (const id of canvas.memberIds ?? []) ids.add(id)
-  if (canvas.workspaceId) for (const id of workspaceMemberIds(canvas.workspaceId)) ids.add(id)
+/** User ids a comment is news to: two access reads, whoever is asked about. */
+export async function recipientsFor(canvas: Canvas, comment: ElementComment, actorKind: ActorKind): Promise<string[]> {
+  /* the people it is shared with for good, as far as that still holds: the
+     share link counts for nobody here, or one link at any level would mail a
+     private folder's comments to the rest of its workspace */
+  const durable = [canvas.ownerId, ...(canvas.memberIds ?? [])].filter((id): id is string => !!id)
+  if (canvas.workspaceId) durable.push(...workspaceMemberIds(canvas.workspaceId))
   /* share-link visitors leave no durable trace — the thread they wrote in is
-     the only record that they care about it */
-  for (const c of actions.commentThread(comment)) if (c.fromUserId) ids.add(c.fromUserId)
+     the only record that they care about it, and the link may still let them in */
+  const writers = actions.commentThread(comment).flatMap((c) => (c.fromUserId ? [c.fromUserId] : []))
+  const [holders, readers] = await Promise.all([
+    durableHolders([...new Set(durable)], canvas, 'view'),
+    readersOf([...new Set(writers)], canvas),
+  ])
+  const ids = new Set([...holders, ...readers])
   if (actorKind === 'user' && comment.fromUserId) ids.delete(comment.fromUserId)
   return [...ids]
 }
@@ -69,7 +77,61 @@ export function onCanvasEvent(canvasId: string, event: CanvasEvent): void {
     ...(event.frame ? { frameName: event.frame.name } : {}),
     actorKind: event.actorKind,
   }
-  for (const userId of recipientsFor(canvas, event.comment, event.actorKind)) queue(userId, canvasId, item)
+  /* someone the comment @mentions hears about it at once, on its own, and
+     not again in the digest; the author's own mention tells nobody */
+  const author = event.actorKind === 'user' ? event.comment.fromUserId : undefined
+  const mentioned = (event.mentions ?? []).filter((id) => id !== author)
+  const told = new Set(mentioned)
+  recipientsFor(canvas, event.comment, event.actorKind)
+    .then((recipients) => {
+      for (const userId of recipients) if (!told.has(userId)) queue(userId, canvasId, item)
+    })
+    .catch((err: unknown) => console.error('[comments] could not tell who a comment is for', err))
+  if (mentioned.length) void tellMentioned(canvasId, item, mentioned)
+}
+
+/** Email the people a comment @mentions (resolved when it was posted,
+ *  server/canvasPeople.ts), each once. Someone who switched comment emails
+ *  off, was banned or can no longer open the canvas is not written to. */
+async function tellMentioned(canvasId: string, item: PendingComment, ids: string[]) {
+  try {
+    const people = await mailableForComments(ids)
+    /* access is read after the lookup: it may have changed meanwhile */
+    const canvas = store.canvasIfLoaded(canvasId) ?? (await store.open(canvasId))
+    if (!canvas) return
+    const readers = new Set(
+      await readersOf(
+        people.map((person) => person.id),
+        canvas,
+      ),
+    )
+    await Promise.all(
+      people
+        .filter((person) => readers.has(person.id))
+        .map((person) =>
+          sendMail(mentionEmail(person, canvas, item)).catch((err: unknown) => {
+            console.error(`[comments] mention email to ${person.id} failed`, err)
+          }),
+        ),
+    )
+  } catch (err) {
+    console.error(`[comments] could not read the people mentioned on ${canvasId}`, err)
+  }
+}
+
+/** The email for one comment that names the person. */
+function mentionEmail(
+  person: Mailable,
+  canvas: Pick<Canvas, 'id' | 'name'>,
+  { comment, frameName }: PendingComment,
+): { to: string; subject: string; text: string } {
+  const where = frameName ? `in ${quote(frameName)}` : 'on the canvas'
+  const text = comment.text.length > 600 ? `${comment.text.slice(0, 597)}…` : comment.text
+  return {
+    to: person.email,
+    subject: `${comment.from} mentioned you on ${quote(canvas.name)}`,
+    text: `Hi ${person.name || 'there'},\n\n${comment.from} mentioned you ${where}:\n\n  ${quote(text.replace(/\n/g, '\n  '))}\n\nReply in the thread:\n${commentLink(comment)}\n\n—\nYou get this because you collaborate on ${quote(canvas.name)}. Turn comment emails off under Settings → Your account: ${settingsLink('account')}\n`,
+  }
 }
 
 function queue(userId: string, canvasId: string, item: PendingComment) {
@@ -95,10 +157,16 @@ async function flush(key: string) {
        of which mean: send nothing. Access is checked here, not only when
        the batch opened, so a comment never reaches someone who could no
        longer open the canvas to read it. */
-    const canvas = store.getCanvas(batch.canvasId)
-    if (!canvas || !canAccessCanvas(batch.userId, canvas)) return
+    const canvas = store.canvasIfLoaded(batch.canvasId) ?? (await store.open(batch.canvasId))
+    if (!canvas || !(await canAccessCanvas(batch.userId, canvas))) return
     const [person] = await mailableForComments([batch.userId])
     if (!person) return
+    /* A pin move replaces the object we queued. Use the latest wording
+       even when the author edited after moving it. */
+    for (const item of batch.items) {
+      const current = actions.commentThread(item.comment).find((c) => c.id === item.comment.id)
+      if (current?.editedAt) item.comment = current
+    }
     await sendMail(digest(person, canvas, batch.items))
   } catch (err) {
     console.error(`[comments] notification email to ${batch.userId} failed`, err)

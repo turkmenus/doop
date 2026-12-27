@@ -1,6 +1,7 @@
 import express from 'express'
 import * as meta from './meta.ts'
-import { extensions, OAuthStartError, type OAuthCallbackQuery, type OAuthConnect } from './extensions.ts'
+import { OAuthStartError } from './oauthStartError.ts'
+import { extensions, type OAuthCallbackQuery, type OAuthConnect } from './extensions.ts'
 import { DESKTOP_CONNECT_PATH, isDesktopState, markDesktopState, unmarkDesktopState } from '../shared/desktopConnect.ts'
 
 /**
@@ -11,7 +12,7 @@ import { DESKTOP_CONNECT_PATH, isDesktopState, markDesktopState, unmarkDesktopSt
  */
 export const integrationsRouter = express.Router()
 
-export interface IntegrationsStatus {
+interface IntegrationsStatus {
   meta: meta.MetaConnectionInfo & { enabled: boolean }
   /** one key per extension (see server/extensions.ts) — the client side of
    *  each integration knows its own shape */
@@ -124,7 +125,11 @@ for (const [id, oauth] of oauthConnections) {
  * part — it may well be another account. Anything else falls through to
  * the gated callback above.
  */
-export function relayDesktopCallback(req: express.Request, res: express.Response, next: express.NextFunction) {
+export function relayDesktopCallback(
+  req: express.Request<{ provider: string }>,
+  res: express.Response,
+  next: express.NextFunction,
+) {
   const provider = req.params.provider ?? ''
   if (!oauthConnections.has(provider) || !isDesktopState(req.query.state)) return next()
   const params = new URLSearchParams({ ...callbackQuery(req.query), provider })

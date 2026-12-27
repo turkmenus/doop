@@ -1,12 +1,6 @@
 import Foundation
 import WebKit
 
-struct APIError: LocalizedError {
-    let status: Int
-    let message: String
-    var errorDescription: String? { message }
-}
-
 @MainActor
 final class DoopClient {
     let server: ServerAddress
@@ -41,10 +35,15 @@ final class DoopClient {
             throw APIError(status: 0, message: "The server returned an unexpected response.")
         }
         guard (200..<300).contains(http.statusCode) else {
-            let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            let detail = payload?["message"] as? String ?? payload?["error"] as? String
+            struct Failure: Decodable {
+                var message: String?
+                var error: String?
+                var pages: [CanvasPage]?
+            }
+            let payload = try? JSONDecoder().decode(Failure.self, from: data)
+            let detail = payload?.message ?? payload?.error
             let message = detail == "resident_limit" ? "Your agent allowance is used up. Connect a model account in Doop’s account settings." : detail
-            throw APIError(status: http.statusCode, message: message ?? "Request failed (\(http.statusCode)).")
+            throw APIError(status: http.statusCode, message: message ?? "Request failed (\(http.statusCode)).", pages: payload?.pages)
         }
         return data
     }
@@ -95,6 +94,7 @@ final class AppModel: ObservableObject {
     init() {
         let address = UserDefaults.standard.string(forKey: "serverOrigin").flatMap(ServerAddress.init) ?? .hosted
         client = DoopClient(server: address)
+        Analytics.shared.start(server: address)
         // Start following Live Activities at once: iOS may have launched the app in
         // the background only to hand over a server-started activity's push token.
         let client = self.client
@@ -130,6 +130,7 @@ final class AppModel: ObservableObject {
             #endif
             guard self.client === client else { return }
             user = session?.user
+            if let user { Analytics.shared.identify(user) }
             #if DEBUG
             // -exportCanvas <id>: write the canvas JSON the app can read to its tmp dir (simulator automation).
             if user != nil, let id = UserDefaults.standard.string(forKey: "exportCanvas") {
@@ -158,7 +159,7 @@ final class AppModel: ObservableObject {
         if user == nil { throw APIError(status: 0, message: "Check your email to verify your account, then sign in.") }
     }
 
-    /// Google / Microsoft / SSO: the provider round trip runs in a browser sheet
+    /// The provider round trip runs in a browser sheet
     /// (`WebSignIn`), which hands back a one-time token the app redeems for the
     /// session cookie. See `ProviderSignIn` for the flow and its challenge check.
     func signIn(with provider: SignInProvider) async throws {
@@ -189,7 +190,7 @@ final class AppModel: ObservableObject {
             await AgentLiveActivities.shared.reconcile(canvases: items, openBefore: openBefore, client: client)
         } catch {
             guard self.client === client else { return }
-            if (error as? APIError)?.status == 401 { user = nil; canvases = []; workspaces = [] }
+            if (error as? APIError)?.status == 401 { user = nil; canvases = []; workspaces = []; Analytics.shared.reset() }
             self.error = error.localizedDescription
         }
     }
@@ -210,6 +211,7 @@ final class AppModel: ObservableObject {
         await AgentLiveActivities.shared.endAll(client: client)
         _ = try await client.data("/api/auth/sign-out", method: "POST", body: [:])
         await client.clearCookies()
+        Analytics.shared.reset()
         user = nil
         canvases = []
         workspaces = []
@@ -229,9 +231,8 @@ final class AppModel: ObservableObject {
         if user == nil { throw APIError(status: 0, message: "Signed in, but no session came back. Try again.") }
     }
 
-    /// Whether this account can prove itself with a password: an account that
-    /// only ever signed in through Google / Microsoft / SSO has none. Throws
-    /// rather than guessing: a lookup that failed must not drop the password.
+    /// Only accounts with a password can use it to confirm deletion.
+    /// A failed lookup must never skip the password prompt.
     func hasPassword() async throws -> Bool {
         struct Account: Decodable { var providerId: String }
         let accounts: [Account] = try await client.get("/api/auth/list-accounts")
@@ -250,6 +251,7 @@ final class AppModel: ObservableObject {
             throw APIError(status: error.status, message: "Sign out, sign in again, and then delete your account.")
         }
         await client.clearCookies()
+        Analytics.shared.reset()
         user = nil
         canvases = []
         workspaces = []
@@ -259,6 +261,8 @@ final class AppModel: ObservableObject {
         await AgentLiveActivities.shared.stopSystem(client: client)
         await AgentLiveActivities.shared.endAll(client: client)
         client = DoopClient(server: server)
+        Analytics.shared.reset()
+        Analytics.shared.start(server: server)
         UserDefaults.standard.set(server.origin.absoluteString, forKey: "serverOrigin")
         user = nil
         canvases = []

@@ -1,23 +1,29 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent } from 'react'
-import { useStore, type ComposerSend } from '../lib/store'
+import { pickedSelectors, useStore, type ComposerSend } from '../lib/store'
 import { api, type Allowance } from '../lib/api'
 import { posthog } from '../lib/posthog'
+import { formatMegabytes } from '../lib/planFeatures'
+import { PRO_UPLOAD_BYTES } from '../../shared/billing'
 import { uploadImageFrames } from '../lib/frameClipboard'
 import { arrivedDeliverable } from '../lib/composerFlight'
 import { isResidentLimit, meterText, useAllowance } from './TeamAllowance'
 import { Button } from './ui/button'
+import { Input } from './ui/input'
 import { Textarea } from './ui/textarea'
 import { Note } from './ui/note'
 import { Tooltip } from './ui/tooltip'
 import { DoopMark } from './Logo'
-import { ArrowUpIcon, AttachmentIcon, FrameIcon, XIcon } from './ui/icons'
+import { ArrowUpIcon, AttachmentIcon, BookOpenIcon, FrameIcon, XIcon } from './ui/icons'
 import { ModelPicker } from './ModelPicker'
+import { navigate } from '../lib/navigate'
+import { useSkillMenu } from './SkillMenu'
 import { currentRunnerPick, useRunnerPick } from '../lib/runnerPick'
 import { resolveRunnerPick } from '../../shared/agentRunner'
 import { AGENT_ROLES, DEFAULT_ROLE_ID, mentionedRoles } from '../../shared/agents'
 import { LayerKindIcon } from './LayerKindIcon'
-import { buildLayerTree, findLayer, layerName } from '../lib/layers'
-import type { CardScope } from '../../shared/types'
+import { findLayer, layerName, layerTreeOf } from '../lib/layers'
+import type { CardScope, CardTarget } from '../../shared/types'
+import { exceedsCardTargetLimit, MAX_CARD_TARGETS, scopeFromTargets } from '../../shared/cardScope'
 import type { LayerKind } from '../lib/layers'
 import { t as translate, useT } from '@/lib/i18n'
 import { cn } from '@/lib/utils'
@@ -36,6 +42,10 @@ import { cn } from '@/lib/utils'
 const MAX_ATTACHMENTS = 4
 /** the scope chip's label is cut here so a long text node never eats the row */
 const MAX_SCOPE_LABEL = 24
+/** Bottom padding for the scrolling list right above the composer: the scope
+ *  chip's row (34px: its 10px top padding and the 24px chip) floats over the
+ *  end of that list, and 12px more keeps the last line off the chip's edge. */
+export const SCOPE_ROW_CLEARANCE = 'pb-[46px]'
 /** the field grows with the draft up to this many lines, then scrolls */
 const MAX_COMPOSER_LINES = 6
 /** a ⌘/ older than this is ignored by a composer that mounts later */
@@ -51,13 +61,6 @@ interface ScopeChip {
 function clip(text: string): string {
   return text.length > MAX_SCOPE_LABEL ? `${text.slice(0, MAX_SCOPE_LABEL - 1).trimEnd()}…` : text
 }
-
-/** "frame:element" for an element scope, the frame id alone for a frame one */
-function scopeKey(scope: CardScope): string {
-  return scope.selector ? `${scope.frameId}:${scope.selector}` : scope.frameId
-}
-
-const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024 // mirrors the server's asset cap
 
 /** How long after a submit a newly created frame still gets the camera. */
 const FLY_WINDOW_MS = 3 * 60_000
@@ -121,12 +124,10 @@ async function sendPrompt(args: {
   const { canvasId, text, files, scope, allowance } = args
   const store = useStore.getState()
   if (store.composerSend?.status === 'busy') return
-  /* known-doomed send: no free tasks and no model account. Open the wall
-     up front instead of uploading attachments only to 403 — but confirm
-     against the server first, since the cached allowance can be stale
-     (an account connected in another tab). The server enforces either
-     way, so an unreachable check just falls through. Text stays in place. */
-  if (allowance && !allowance.byoModel && allowance.used >= allowance.limit) {
+  /* Check before uploading files when the allowance looks exhausted. Text alone
+     can go straight to the server, which can recognise work already in progress
+     even when the last free task was just spent. */
+  if (files.length && allowance && !allowance.byoModel && allowance.used >= allowance.limit) {
     setSend({ canvasId, status: 'busy' })
     const fresh = await api.agentAllowance().catch(() => null)
     setSend(null)
@@ -148,7 +149,7 @@ async function sendPrompt(args: {
     /* "@copy tighten the hero" goes to the Copywriter, "@copy @a11y …" to
        both in that order; no mention is Doop's */
     const mentioned = mentionedRoles(text, store.canvas?.team ?? AGENT_ROLES).map((role) => role.id)
-    await api.addCard(
+    const card = await api.addCard(
       canvasId,
       text,
       mentioned.length > 0 ? mentioned : [DEFAULT_ROLE_ID],
@@ -156,10 +157,18 @@ async function sendPrompt(args: {
       scope,
       runner,
     )
+    if (card.failedAt) throw new Error(card.failureReason || translate('panels.promptSendFailed'))
+    if (card.submission === 'existing') {
+      setSend(null)
+      store.pushNotice(translate(card.endedAt ? 'panels.chatDone' : 'panels.promptAlreadyQueued'))
+      return
+    }
     posthog.capture('prompt_bar_submitted', {
+      retried: card.submission === 'retry',
       attachments: refFrames.length,
       agents: mentioned.length,
       scope: scope ? (scope.selector ? 'element' : 'frame') : 'none',
+      targets: scope ? 1 + (scope.additionalTargets?.length ?? 0) : 0,
       runner: runner?.provider ?? 'default',
     })
     flyToNextFrame(
@@ -206,9 +215,18 @@ interface Attachment {
 }
 
 export function PromptBar({ canvasId }: { canvasId: string }) {
-  const frames = useStore((s) => s.canvas?.frames)
+  const t = useT()
+  const selectedIds = useStore((s) => s.selectedIds)
+  const selectedElements = useStore((s) => s.selectedElements)
   const selectedId = useStore((s) => s.selectedId)
   const selectedElement = useStore((s) => s.selectedElement)
+  /* the scoped frame's name and HTML, never the frames list: a peer's drag step or an agent's chunk into
+     another frame makes a new list many times a second, and the layer name below costs a parse of the HTML */
+  const frameId = selectedElement?.frameId ?? selectedId
+  const frameName = useStore((s) => s.canvas?.frames.find((f) => f.id === frameId)?.name)
+  const frameHtml = useStore((s) =>
+    selectedElement ? s.canvas?.frames.find((f) => f.id === frameId)?.html : undefined,
+  )
   const focusAt = useStore((s) => s.composerFocusAt)
   const text = useStore((s) => s.composerDrafts[canvasId] ?? '')
   const setDraft = useStore((s) => s.setComposerDraft)
@@ -227,20 +245,29 @@ export function PromptBar({ canvasId }: { canvasId: string }) {
      so a new selection brings the chip back. */
   const [dismissed, setDismissed] = useState<string | null>(null)
   const chip = useMemo<ScopeChip | null>(() => {
-    const frame = frames?.find((f) => f.id === (selectedElement?.frameId ?? selectedId))
-    if (!frame) return null
-    const scope: CardScope = selectedElement
-      ? { frameId: frame.id, selector: selectedElement.selector }
-      : { frameId: frame.id }
-    if (dismissed === scopeKey(scope)) return null
-    if (!selectedElement) return { scope, label: frame.name, kind: 'frame' }
-    const node = findLayer(buildLayerTree(frame.html), selectedElement.selector)
+    if (!frameId || frameName === undefined) return null
+    const targets: CardTarget[] = selectedIds.filter((id) => id !== frameId).map((id) => ({ frameId: id }))
+    if (selectedElement) {
+      for (const selector of pickedSelectors({ selectedElement, selectedElements })) {
+        targets.push({ frameId, selector })
+      }
+    } else targets.push({ frameId })
+    const scope = scopeFromTargets(targets)!
+    if (dismissed === JSON.stringify(scope)) return null
+    if (scope.additionalTargets) {
+      const label = selectedElement
+        ? t('panels.promptSelectionCount', { count: targets.length })
+        : t('rail.frameCount', { count: targets.length })
+      return { scope, label, kind: selectedElement ? 'box' : 'frame' }
+    }
+    if (!selectedElement) return { scope, label: frameName, kind: 'frame' }
+    const node = findLayer(layerTreeOf({ id: frameId, html: frameHtml ?? '' }), selectedElement.selector)
     return {
       scope,
       label: node ? layerName(node) : (selectedElement.selector.split(' > ').at(-1) ?? ''),
       kind: node?.kind ?? 'box',
     }
-  }, [frames, selectedId, selectedElement, dismissed])
+  }, [frameId, frameName, frameHtml, selectedIds, selectedElement, selectedElements, dismissed, t])
   const [attachments, setAttachments] = useState<Attachment[]>([])
   /* attachment slips (too big, too many) — local and brief, unlike a failed
      send, which the store keeps until the draft changes */
@@ -250,7 +277,14 @@ export function PromptBar({ canvasId }: { canvasId: string }) {
   const error = attachError ?? sendError
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
-  const t = useT()
+  const skillMenu = useSkillMenu({
+    from: { canvasId },
+    text,
+    setText: (value) => setDraft(canvasId, value),
+    inputRef,
+    /* the store keeps the draft per canvas, so leaving to add a skill loses nothing */
+    offerNew: true,
+  })
   const meter = meterText(allowance, t, pickedProvider, picked?.runner.name)
 
   useLayoutEffect(() => {
@@ -280,10 +314,13 @@ export function PromptBar({ canvasId }: { canvasId: string }) {
   function addFiles(list: Iterable<File>) {
     const images = [...list].filter((f) => f.type.startsWith('image/'))
     if (!images.length) return
-    const oversize = images.find((f) => f.size > MAX_ATTACHMENT_BYTES)
-    const fitting = images.filter((f) => f.size <= MAX_ATTACHMENT_BYTES)
+    /* Joining a paid workspace also lifts the limit on personal canvases. Only
+       the server knows the current membership, so reject just the absolute cap here. */
+    const limit = PRO_UPLOAD_BYTES
+    const oversize = images.find((f) => f.size > limit)
+    const fitting = images.filter((f) => f.size <= limit)
     const room = MAX_ATTACHMENTS - attachments.length
-    if (oversize) showError(t('panels.promptTooBig', { name: oversize.name }))
+    if (oversize) showError(t('panels.promptTooBig', { name: oversize.name, size: formatMegabytes(limit) }))
     else if (fitting.length > room) showError(t('panels.promptTooMany', { count: MAX_ATTACHMENTS }))
     const ok = fitting.slice(0, Math.max(0, room))
     if (ok.length)
@@ -298,6 +335,10 @@ export function PromptBar({ canvasId }: { canvasId: string }) {
   async function submit(prompt: string) {
     const clean = prompt.trim()
     if (!clean || busy) return
+    if (exceedsCardTargetLimit(chip?.scope)) {
+      showError(t('panels.promptTooManyTargets', { count: MAX_CARD_TARGETS }))
+      return
+    }
     const files = attachments.map((a) => a.file)
     await sendPrompt({ canvasId, text: clean, files, scope: chip?.scope, allowance })
     /* the thumbnails go once the card is queued: the files were handed to
@@ -309,9 +350,10 @@ export function PromptBar({ canvasId }: { canvasId: string }) {
   }
 
   function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (skillMenu.onKeyDown(e)) return
     if (e.key === 'Escape' && chip) {
       e.preventDefault()
-      setDismissed(scopeKey(chip.scope))
+      setDismissed(JSON.stringify(chip.scope))
       return
     }
     /* Enter sends, ⇧Enter breaks the line; an Enter that commits an IME
@@ -345,21 +387,66 @@ export function PromptBar({ canvasId }: { canvasId: string }) {
   return (
     <div
       className={cn(
-        'flex shrink-0 flex-col gap-1.5 border-t border-line-soft bg-surface px-3 pt-2.5 pb-2',
+        'relative flex shrink-0 flex-col gap-1.5 border-t border-line-soft bg-surface px-3 pt-2.5 pb-2',
+        /* the chip's row above carries the composer's top edge */
+        chip && 'border-t-transparent',
         dropping && 'bg-paper-deep',
       )}
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
       onDrop={onDrop}
     >
+      {/* the scope chip floats above the composer over the strip the
+          conversation keeps clear at its end (SCOPE_ROW_CLEARANCE), so picking
+          an element or a frame moves nothing in the panel: the composer
+          grows upward over empty space instead of pushing the chat */}
+      {chip && (
+        <div
+          className={cn(
+            'absolute inset-x-0 bottom-full flex border-t border-line-soft bg-surface px-3 pt-2.5',
+            dropping && 'bg-paper-deep',
+          )}
+        >
+          <span
+            className="flex h-6 min-w-0 max-w-full items-center gap-1.5 rounded-row pr-1 pl-2 text-label text-ink-soft shadow-ring"
+            title={
+              chip.scope.additionalTargets
+                ? chip.label
+                : chip.kind === 'frame'
+                  ? t('panels.promptScopedFrame', { name: chip.label })
+                  : t('panels.promptScopedElement', { name: chip.label || t('panels.promptElement') })
+            }
+          >
+            <span className="flex-none text-ink-faint">
+              {chip.kind === 'frame' ? <FrameIcon className="size-3.5" /> : <LayerKindIcon kind={chip.kind} />}
+            </span>
+            <span className="min-w-0 truncate">{clip(chip.label || t('panels.promptElement'))}</span>
+            <Button
+              variant="bare"
+              className="size-4 flex-none justify-center rounded-full p-0 text-ink-faint hover:bg-paper-deep hover:text-ink"
+              aria-label={
+                chip.scope.additionalTargets
+                  ? t('panels.promptRemoveSelectionScope')
+                  : chip.kind === 'frame'
+                    ? t('panels.promptRemoveFrameScope')
+                    : t('panels.promptRemoveElementScope')
+              }
+              disabled={busy}
+              onClick={() => setDismissed(JSON.stringify(chip.scope))}
+            >
+              <XIcon className="size-3" aria-hidden />
+            </Button>
+          </span>
+        </div>
+      )}
       {attachments.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
           {attachments.map((a) => (
-            <div key={a.preview} className="relative h-11 w-11 overflow-hidden rounded-[7px] bg-paper shadow-ring">
+            <div key={a.preview} className="relative h-11 w-11 overflow-hidden rounded-row bg-paper shadow-ring">
               <img src={a.preview} alt={a.file.name} className="block h-full w-full object-cover" />
               <Button
                 variant="bare"
-                className="absolute right-0.5 top-0.5 size-4 justify-center rounded-full bg-black/55 p-0 text-xs leading-none text-white hover:bg-black/70 hover:text-white"
+                className="absolute right-0.5 top-0.5 size-4 justify-center rounded-full bg-black/55 p-0 text-label leading-none text-white hover:bg-black/70 hover:text-white"
                 aria-label={t('panels.promptRemoveAttachment', { name: a.file.name })}
                 disabled={busy}
                 onClick={() => removeAttachment(a.preview)}
@@ -371,57 +458,32 @@ export function PromptBar({ canvasId }: { canvasId: string }) {
         </div>
       )}
       <form
-        className="rounded-[10px]"
+        className="relative rounded-pill"
         onSubmit={(e) => {
           e.preventDefault()
           void submit(text)
         }}
       >
-        <input
+        <Input
           ref={fileRef}
           type="file"
           accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
           multiple
           hidden
+          className="hidden"
+          aria-label={t('panels.promptAttach')}
           onChange={(e) => {
             addFiles(e.target.files ?? [])
             e.target.value = '' // same file can be re-picked after removal
           }}
         />
-        {chip && (
-          <div className="mb-2 flex">
-            <span
-              className="flex h-6 min-w-0 max-w-full items-center gap-1.5 rounded-[6px] pr-1 pl-2 text-[12px] text-ink-soft shadow-ring"
-              title={
-                chip.kind === 'frame'
-                  ? t('panels.promptScopedFrame', { name: chip.label })
-                  : t('panels.promptScopedElement', { name: chip.label || t('panels.promptElement') })
-              }
-            >
-              <span className="flex-none text-ink-faint">
-                {chip.kind === 'frame' ? <FrameIcon className="size-3.5" /> : <LayerKindIcon kind={chip.kind} />}
-              </span>
-              <span className="min-w-0 truncate">{clip(chip.label || t('panels.promptElement'))}</span>
-              <Button
-                variant="bare"
-                className="size-4 flex-none justify-center rounded-full p-0 text-ink-faint hover:bg-paper-deep hover:text-ink"
-                aria-label={
-                  chip.kind === 'frame' ? t('panels.promptRemoveFrameScope') : t('panels.promptRemoveElementScope')
-                }
-                disabled={busy}
-                onClick={() => setDismissed(scopeKey(chip.scope))}
-              >
-                <XIcon className="size-3" aria-hidden />
-              </Button>
-            </span>
-          </div>
-        )}
+        {skillMenu.menu}
         <Textarea
           ref={inputRef}
           variant="bare"
           rows={1}
           aria-label={t('panels.promptAria')}
-          className="block overflow-y-auto px-0.5 text-[12.5px] leading-[1.45] placeholder:text-ink-ghost md:text-[12.5px]"
+          className="block overflow-y-auto px-0.5 text-body placeholder:text-ink-ghost desktop:text-body"
           value={text}
           disabled={busy}
           placeholder={
@@ -431,8 +493,8 @@ export function PromptBar({ canvasId }: { canvasId: string }) {
                 : t('panels.promptPlaceholderElement')
               : t('panels.promptPlaceholder')
           }
+          {...skillMenu.inputProps}
           onKeyDown={onKeyDown}
-          onChange={(e) => setDraft(canvasId, e.target.value)}
           onPaste={(e) => {
             const images = [...(e.clipboardData?.files ?? [])].filter((f) => f.type.startsWith('image/'))
             if (images.length) {
@@ -445,13 +507,26 @@ export function PromptBar({ canvasId }: { canvasId: string }) {
           <Button
             variant="bare"
             size="icon-sm"
-            className="size-7 rounded-[7px] text-ink-faint hover:bg-paper-deep hover:text-ink"
+            className="size-7 rounded-row text-ink-faint hover:bg-paper-deep hover:text-ink"
             aria-label={t('panels.promptAttach')}
             title={t('panels.promptAttachTitle')}
             disabled={busy}
             onClick={() => fileRef.current?.click()}
           >
             <AttachmentIcon className="size-3.5" />
+          </Button>
+          <Button
+            variant="bare"
+            size="icon-sm"
+            className="size-7 rounded-row text-ink-faint hover:bg-paper-deep hover:text-ink"
+            aria-label={t('skills.menuLabel')}
+            title={t('skills.menuButton')}
+            disabled={busy}
+            /* keep the field's caret: the / goes where the person was typing */
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={skillMenu.openMenu}
+          >
+            <BookOpenIcon className="size-3.5" />
           </Button>
           <span className="flex-1" />
           <ModelPicker disabled={busy} />
@@ -479,14 +554,30 @@ export function PromptBar({ canvasId }: { canvasId: string }) {
           </Tooltip>
         </div>
       </form>
+      {/* the picked connection's sign-in lapsed: whatever is sent fails until it is reconnected */}
+      {picked?.runner.signedOut && (
+        <div className="flex items-center gap-2">
+          <Note tone="error" size="sm" className="min-w-0 text-caption">
+            {t('panels.promptSignedOut', { name: picked.runner.name })}
+          </Note>
+          <Button
+            size="inline"
+            variant="link"
+            className="ml-auto flex-none"
+            onClick={() => navigate('/settings?pane=agent')}
+          >
+            {t('panels.promptReconnect')}
+          </Button>
+        </div>
+      )}
       {(error || sent) && (
-        <div className="text-[11px] leading-[1.4]">
+        <div className="text-caption">
           {error ? (
-            <Note tone="error" size="sm" className="text-[11px]">
+            <Note tone="error" size="sm" className="text-caption">
               {error}
             </Note>
           ) : (
-            <Note size="sm" className="text-[11px] text-ink-soft">
+            <Note size="sm" className="text-caption text-ink-soft">
               <DoopMark size={11} /> {t('panels.promptSent')}
             </Note>
           )}

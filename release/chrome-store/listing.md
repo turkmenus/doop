@@ -1,25 +1,25 @@
 # Chrome Web Store listing draft
 
-Name: Doop Cature
+Name: Doop Capture
 
 Summary: Capture a page or section as editable HTML and paste it into Doop.
 
 ## Description
 
-Bring a website into your design workflow with Doop Cature.
+Bring a website into your design workflow with Doop Capture.
 
 Select a section or capture the currently loaded page, copy the result, and paste it into a Doop canvas as an editable HTML frame. Keep the text, layout, and computed styles as a starting point for your next design.
 
 HOW TO USE
 
-1. Open a website and click Doop Cature in your toolbar.
+1. Open a website and click Doop Capture in your toolbar.
 2. Choose Select a section or Capture entire page.
 3. Click Copy to Doop in the capture toolbar.
 4. Open an editable Doop canvas and paste.
 
 Captures are processed locally in your browser. The extension copies captured HTML to your clipboard; pasting into Doop saves it through your Doop account. Images can remain linked to their original websites.
 
-Requires access to an editable Doop canvas. Capture fidelity varies by website. Scroll to load lazy content before capturing. Embedded frames, shadow DOM, canvas graphics, custom fonts, and virtualized offscreen content are not fully supported. Captures over 3 MB require selecting a smaller section. Chrome internal pages and Chrome Web Store pages cannot be captured.
+Requires access to an editable Doop canvas. Capture fidelity varies by website. Scroll to load lazy content before capturing. Text and layout stay editable. Fonts, video stills and canvas graphics are included when the browser can read them. Embedded frames and offscreen content can be missing. Each paste saves a separate frame and can upload its stylesheet as a canvas asset. If the HTML exceeds 3 MB or the separate stylesheet exceeds 5 MB, select a smaller section. Chrome internal pages and Chrome Web Store pages cannot be captured.
 
 ## Single purpose
 

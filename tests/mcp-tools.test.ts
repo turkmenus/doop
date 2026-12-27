@@ -1,11 +1,23 @@
+import { stubEnv, unstubAllEnvs } from './envStub.ts'
+import { activityOf, saveActivity } from './support/activityLog.ts'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { describe, expect, it, vi } from 'vitest'
 import { buildMcpServer } from '../server/mcp.ts'
 import { FRAME_PREVIEW_URI } from '../server/chatgptApp.ts'
+import { IMAGE_PROVIDER_NOTE } from '../server/imageGen.ts'
+import { RESIDENT_TOOLS } from '../server/resident.ts'
+import { MAX_DECISION_CHARS } from '../shared/designDecisions.ts'
 import packageJson from '../package.json' with { type: 'json' }
 
-vi.mock('../server/db/persist.ts', () => ({ saveCanvas: () => {}, saveFrame: () => {}, saveActivity: () => {} }))
+/* access reads from the server's memory: there is no database here */
+vi.mock('../server/accessReads.ts', () => import('./memoryAccess.ts'))
+vi.mock('../server/db/persist.ts', () => ({
+  readTasks: async () => ({ tasks: [], feedback: [] }),
+  saveCanvas: () => {},
+  saveFrame: () => {},
+  saveActivity: (...args: Parameters<typeof saveActivity>) => saveActivity(...args),
+}))
 
 interface ToolInputSchema {
   properties?: Record<string, unknown>
@@ -97,6 +109,8 @@ describe('MCP generate_image tool contract', () => {
       )
       expect(new Set(schema.required)).toEqual(new Set(['prompt', 'canvas_id', 'agent_name']))
       expect(client.getInstructions()).toContain('generate_image')
+      expect(generate!.description).toMatch(/quota|charges/)
+      expect(generate!.description).not.toMatch(/Gemini|OpenAI|ChatGPT|API key/i)
 
       /* an unknown canvas must be refused before anything is spent */
       const result = await client.callTool({
@@ -108,6 +122,61 @@ describe('MCP generate_image tool contract', () => {
       await client.close()
       await server.close()
     }
+  })
+
+  it('returns setup instructions when no account or server key can generate images', async ({ onTestFinished }) => {
+    const canvas = { id: 'no-image-provider', ownerId: 'test-owner-id', name: 'Test', frames: [] }
+    const { client, close } = await pagesClient(canvas, 'ChatGPT')
+    onTestFinished(close)
+    const accounts = vi.spyOn(await import('../server/modelAccounts.ts'), 'getAccounts').mockResolvedValue([])
+    onTestFinished(() => accounts.mockRestore())
+    onTestFinished(unstubAllEnvs)
+    for (const key of ['OPENAI_API_KEY', 'GEMINI_API_KEY', 'ARK_API_KEY']) stubEnv(key, undefined)
+
+    const result = await client.callTool({
+      name: 'generate_image',
+      arguments: { prompt: 'a red circle', canvas_id: canvas.id, agent_name: 'Test' },
+    })
+    expect(result).toMatchObject({
+      isError: true,
+      content: [{ type: 'text', text: expect.stringContaining('Settings → Doop Agent') }],
+    })
+  })
+})
+
+describe('save_decision length limit', () => {
+  /* agents reported "save_decision rejects decision >500 characters but its
+     schema omits maxLength": the schema has to carry the limit the server enforces */
+  it('states the server limit in the MCP schema', async () => {
+    const server = buildMcpServer('Test Owner', 'test-owner-id')
+    const client = new Client({ name: 'doop-tool-contract-test', version: '1.0.0' })
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+    await server.connect(serverTransport)
+    await client.connect(clientTransport)
+    try {
+      const tool = (await client.listTools()).tools.find((entry) => entry.name === 'save_decision')!
+      const decision = (tool.inputSchema.properties as Record<string, { maxLength?: number; description?: string }>)
+        .decision!
+      expect(decision.maxLength).toBe(MAX_DECISION_CHARS)
+      expect(decision.description).toContain(`at most ${MAX_DECISION_CHARS} characters`)
+      expect(tool.description).toContain(`at most ${MAX_DECISION_CHARS} characters`)
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
+
+  it('states the server limit in the resident agent schema', () => {
+    const tool = RESIDENT_TOOLS.find((entry) => entry.name === 'save_decision')!
+    const decision = (tool.input_schema.properties as Record<string, { maxLength?: number; description?: string }>)
+      .decision!
+    expect(decision.maxLength).toBe(MAX_DECISION_CHARS)
+    expect(decision.description).toContain(`at most ${MAX_DECISION_CHARS} characters`)
+  })
+
+  it('tells the resident agent its generate_image needs an image provider', () => {
+    const tool = RESIDENT_TOOLS.find((entry) => entry.name === 'generate_image')!
+    expect(tool.description).toContain(IMAGE_PROVIDER_NOTE)
   })
 })
 
@@ -153,10 +222,13 @@ it('requires the original page list and rejects stale agent replacements', async
   }
 })
 
-async function pagesClient(canvas: { id: string; ownerId: string; name: string; pages?: unknown; frames: unknown[] }) {
+async function pagesClient(
+  canvas: { id: string; ownerId: string; name: string; pages?: unknown; frames: unknown[] },
+  clientName?: string,
+) {
   const { store } = await import('../server/store.ts')
   store.canvases.set(canvas.id, { createdAt: 0, updatedAt: 0, ...canvas } as never)
-  const server = buildMcpServer('Test Owner', 'test-owner-id')
+  const server = buildMcpServer('Test Owner', 'test-owner-id', clientName)
   const client = new Client({ name: 'pages-test', version: '1.0.0' })
   const [a, b] = InMemoryTransport.createLinkedPair()
   await server.connect(b)
@@ -172,6 +244,24 @@ async function pagesClient(canvas: { id: string; ownerId: string; name: string; 
   }
   return { client, close, body }
 }
+
+it('returns a retryable tool error when the target canvas is changing too quickly to load', async ({
+  onTestFinished,
+}) => {
+  const { store } = await import('../server/store.ts')
+  const { CanvasLoadConflict } = await import('../server/canvasLifecycle.ts')
+  const canvas = { id: 'mcp-conflict', ownerId: 'test-owner-id', name: 'Pages', frames: [] }
+  const { client, close } = await pagesClient(canvas)
+  onTestFinished(close)
+  const load = vi.spyOn(store, 'load').mockRejectedValueOnce(new CanvasLoadConflict())
+  onTestFinished(() => load.mockRestore())
+  const result = await client.callTool({
+    name: 'create_canvas_page',
+    arguments: { canvas_id: canvas.id, name: 'Mobile', agent_name: 'Agent' },
+  })
+  expect(result.isError).toBe(true)
+  expect(result.content).toEqual([{ type: 'text', text: 'Error: ' + new CanvasLoadConflict().message }])
+})
 
 it('create_canvas_page adds a named page with a fresh id and keeps the rest', async () => {
   const { client, close, body } = await pagesClient({
@@ -191,6 +281,53 @@ it('create_canvas_page adds a named page with a fresh id and keeps the rest', as
     expect(page.name).toBe('Mobile')
     expect(page.id).toMatch(/^[\w-]{10}$/)
     expect(pages).toEqual([{ id: 'first', name: 'Main', startFrameId: 'f1' }, page])
+  } finally {
+    await close()
+  }
+})
+
+it('update_canvas renames the canvas, tells the room and logs it once', async () => {
+  const actions = await import('../server/actions.ts')
+  const { store } = await import('../server/store.ts')
+  const { MAX_CANVAS_NAME } = await import('../shared/pages.ts')
+  const broadcast = vi.fn()
+  actions.wire(broadcast, () => {})
+  const canvas = { id: 'mcp-rename', ownerId: 'test-owner-id', name: 'Draft', frames: [] }
+  const { client, close, body } = await pagesClient(canvas)
+  const stored = () => store.getCanvas(canvas.id)!.name
+  const rename = (name: string) =>
+    client.callTool({ name: 'update_canvas', arguments: { canvas_id: canvas.id, name, agent_name: 'Agent' } })
+  try {
+    const result = await rename('  Checkout flow ')
+    expect(result.isError).toBeFalsy()
+    expect(body(result)).toMatchObject({ ok: true, id: canvas.id, name: 'Checkout flow' })
+    expect(stored()).toBe('Checkout flow')
+    const renames = () => broadcast.mock.calls.filter(([, message]) => message.type === 'canvas:renamed')
+    expect(renames()).toEqual([[canvas.id, expect.objectContaining({ name: 'Checkout flow' })]])
+
+    expect((await rename('Checkout flow')).isError).toBeFalsy()
+    expect(renames()).toHaveLength(1)
+    expect(activityOf(canvas.id).filter((a) => a.message.includes('renamed the canvas'))).toHaveLength(1)
+
+    expect((await rename('   ')).isError).toBe(true)
+    expect((await rename('x'.repeat(MAX_CANVAS_NAME + 1))).isError).toBe(true)
+    expect(stored()).toBe('Checkout flow')
+  } finally {
+    await close()
+  }
+})
+
+it('update_canvas refuses a canvas the agent can only view', async () => {
+  const canvas = { id: 'mcp-rename-view', ownerId: 'someone-else', name: 'Theirs', linkAccess: 'view', frames: [] }
+  const { store } = await import('../server/store.ts')
+  const { client, close } = await pagesClient(canvas)
+  try {
+    const result = await client.callTool({
+      name: 'update_canvas',
+      arguments: { canvas_id: canvas.id, name: 'Mine now', agent_name: 'Agent' },
+    })
+    expect(result.isError).toBe(true)
+    expect(store.getCanvas(canvas.id)!.name).toBe('Theirs')
   } finally {
     await close()
   }
@@ -266,12 +403,42 @@ it('get_canvas lists the pages and narrows the frames to page_id', async () => {
   }
 })
 
+/* A client that reads structuredContent in place of content (Claude Code did)
+   saw only the preview card's frames: no pages, positions or notes (#526) */
+it.each([
+  ['claude-code', false],
+  ['opencode', false],
+  ['openai-mcp', true],
+])('get_canvas sends %s structuredContent: %s', async (clientName, card) => {
+  const { client, close, body } = await pagesClient(
+    {
+      id: `mcp-structured-${clientName}`,
+      ownerId: 'test-owner-id',
+      name: 'Structured',
+      pages: [{ id: 'first', name: 'Main' }],
+      frames: [],
+    },
+    clientName,
+  )
+  try {
+    const result = await client.callTool({
+      name: 'get_canvas',
+      arguments: { canvas_id: `mcp-structured-${clientName}` },
+    })
+    expect(body(result).pages).toEqual([{ id: 'first', name: 'Main' }])
+    if (card) expect(result.structuredContent).toMatchObject({ frames: [] })
+    else expect(result.structuredContent).toBeUndefined()
+  } finally {
+    await close()
+  }
+})
+
 /* What ChatGPT's app review checks on every tool (developers.openai.com/apps-sdk):
    the three safety hints set explicitly, a title, and — for the tools that
    render a preview card — the component wiring (server/chatgptApp.ts). */
 describe('MCP ChatGPT app contract', () => {
-  async function connected() {
-    const server = buildMcpServer('Test Owner', 'test-owner-id')
+  async function connected(clientName?: string) {
+    const server = buildMcpServer('Test Owner', 'test-owner-id', clientName)
     const client = new Client({ name: 'doop-chatgpt-contract-test', version: '1.0.0' })
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
     await server.connect(serverTransport)
@@ -284,6 +451,40 @@ describe('MCP ChatGPT app contract', () => {
       },
     }
   }
+
+  it('keeps the same ordered tool definitions with and without preview cards', async () => {
+    async function definitions(clientName: string) {
+      const { client, close } = await connected(clientName)
+      try {
+        const { tools } = await client.listTools()
+        return tools.map(({ _meta, ...definition }) => definition)
+      } finally {
+        await close()
+      }
+    }
+
+    expect(await definitions('ChatGPT')).toEqual(await definitions('codex-mcp-client'))
+  })
+
+  it('offers native component creation and insertion to ChatGPT', async ({ onTestFinished }) => {
+    const { client, close } = await connected('ChatGPT')
+    onTestFinished(close)
+    const { tools } = await client.listTools()
+    expect(tools.map((tool) => tool.name)).toEqual(
+      expect.arrayContaining(['create_component', 'create_components', 'insert_instance']),
+    )
+  })
+
+  it('describes page, thumbnail and layer operations without product comparisons', async ({ onTestFinished }) => {
+    const { client, close } = await connected('ChatGPT')
+    onTestFinished(close)
+    const { tools } = await client.listTools()
+    for (const name of ['set_page_background', 'set_canvas_thumbnail', 'export_layer']) {
+      const tool = tools.find((entry) => entry.name === name)
+      expect(tool?.description, name).toBeTruthy()
+      expect(tool?.description, name).not.toMatch(/Figma/i)
+    }
+  })
 
   it('declares readOnlyHint, destructiveHint and openWorldHint explicitly on every tool, with a title', async () => {
     const { client, close } = await connected()
@@ -299,13 +500,16 @@ describe('MCP ChatGPT app contract', () => {
         if (a.readOnlyHint) expect(a.destructiveHint, `${tool.name} read-only but destructive`).toBe(false)
       }
       const byName = Object.fromEntries(tools.map((t) => [t.name, t]))
+      for (const name of ['upload_font', 'sync_storybook', 'update_instances', 'publish_library']) {
+        expect(byName[name]?.annotations?.destructiveHint, name).toBe(true)
+      }
       expect(byName.delete_frame!.annotations!.destructiveHint).toBe(true)
       expect(byName.set_frame_html!.annotations!.destructiveHint).toBe(true)
       expect(byName.get_frame_screenshot!.annotations!.readOnlyHint).toBe(true)
       expect(byName.search_images!.annotations!.openWorldHint).toBe(true)
       expect(byName.list_backgrounds!.annotations!.openWorldHint).toBe(false)
       expect(byName.save_decision!.annotations!.idempotentHint).toBe(true)
-      /* calls OpenAI on the person's account */
+      /* sends the prompt to an image provider */
       expect(byName.generate_image!.annotations!.openWorldHint).toBe(true)
       /* start=true clears the frame; find-and-replace can delete content */
       expect(byName.append_frame_html!.annotations!.destructiveHint).toBe(true)
@@ -315,8 +519,46 @@ describe('MCP ChatGPT app contract', () => {
     }
   })
 
+  /* A client with nowhere to embed a card opens each one as a browser tab (Pi
+     did), so only the hosts known to embed it are told about it */
+  it.each([
+    undefined,
+    'pi',
+    'pi-mcp-doop',
+    'codex-mcp-client',
+    'openai-mcp (Codex)',
+    'claude-code',
+    'Claude Code (doop)',
+  ])('offers %s no preview card', async (clientName) => {
+    const { client, close } = await connected(clientName)
+    try {
+      const { tools } = await client.listTools()
+      expect(tools.length).toBeGreaterThan(30)
+      for (const tool of tools) {
+        expect(tool._meta?.ui, tool.name).toBeUndefined()
+        expect(tool._meta?.['openai/outputTemplate'], tool.name).toBeUndefined()
+      }
+    } finally {
+      await close()
+    }
+  })
+
+  it.each(['openai-mcp', 'ChatGPT', 'Anthropic/ClaudeAI', 'Claude', 'claude-ai (via mcp-remote 0.15.1)'])(
+    'offers %s the preview card',
+    async (clientName) => {
+      const { client, close } = await connected(clientName)
+      try {
+        const { tools } = await client.listTools()
+        const meta = tools.find((t) => t.name === 'get_frame_screenshot')!._meta as Record<string, unknown>
+        expect(meta['openai/outputTemplate']).toBe(FRAME_PREVIEW_URI)
+      } finally {
+        await close()
+      }
+    },
+  )
+
   it('links the frame tools to the preview component and serves it as an MCP Apps resource', async () => {
-    const { client, close } = await connected()
+    const { client, close } = await connected('openai-mcp')
     try {
       const { tools } = await client.listTools()
       const byName = Object.fromEntries(tools.map((t) => [t.name, t]))
@@ -357,7 +599,12 @@ describe('MCP ChatGPT app contract', () => {
       expect(html.text).toContain('Design in progress')
       /* retired URIs stay served for chats that still hold them */
       expect(resources.map((r) => r.uri)).toEqual(
-        expect.arrayContaining(['ui://doop/frame-preview-1.html', 'ui://doop/frame-preview-2.html']),
+        expect.arrayContaining([
+          'ui://doop/frame-preview-1.html',
+          'ui://doop/frame-preview-2.html',
+          'ui://doop/frame-preview-3.html',
+          'ui://doop/frame-preview-4.html',
+        ]),
       )
       expect(html.text).toContain('class="retry"')
       const meta = html._meta as Record<string, unknown>

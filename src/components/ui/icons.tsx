@@ -40,6 +40,7 @@ import {
   Bell,
   Blocks,
   Component as LucideComponent,
+  Diamond,
   Calendar,
   BookOpen,
   Brain,
@@ -49,7 +50,9 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronsDownUp,
+  ChevronsUpDown,
   Circle,
+  CircleAlert,
   CircleHelp,
   CirclePlus,
   Clipboard,
@@ -69,6 +72,8 @@ import {
   File,
   FileText,
   Frame,
+  Grid2x2,
+  GripVertical,
   Globe,
   Hand,
   Image,
@@ -110,6 +115,7 @@ import {
   Share,
   Share2,
   SlidersHorizontal,
+  SlidersVertical,
   AlignHorizontalSpaceAround,
   AlignVerticalSpaceAround,
   GapHorizontal,
@@ -124,14 +130,17 @@ import {
   Type,
   Upload,
   Unlink,
+  Unplug,
   User,
   Users,
+  UsersRound,
   Bot,
   Workflow,
   Server,
   Flag,
   MousePointerClick,
   SquareMousePointer,
+  SquareX,
   X,
   Braces,
   Blend,
@@ -139,8 +148,14 @@ import {
   Ruler,
   Space,
   ZoomIn,
+  Compass,
+  AppWindow,
   Rocket,
   Mail,
+  Star,
+  Megaphone,
+  Maximize,
+  Minimize,
 } from 'lucide-react'
 
 type SvgProps = Omit<SVGProps<SVGSVGElement>, 'ref'>
@@ -189,6 +204,7 @@ export const BulletListIcon = icon(List)
 export const OrderedListIcon = icon(ListOrdered)
 
 export const XIcon = icon(X)
+export const StarIcon = icon(Star)
 export const ArrowDownIcon = icon(ArrowDown)
 export const HorizontalPaddingIcon = icon(AlignHorizontalSpaceAround)
 export const VerticalPaddingIcon = icon(AlignVerticalSpaceAround)
@@ -206,6 +222,7 @@ export const TrashIcon = icon(Trash2)
 export const CheckIcon = icon(Check)
 export const ChevronRightIcon = icon(ChevronRight)
 export const ChevronDownIcon = icon(ChevronDown)
+export const ChevronsUpDownIcon = icon(ChevronsUpDown)
 export const AlignStartVerticalIcon = icon(AlignStartVertical)
 export const AlignCenterVerticalIcon = icon(AlignCenterVertical)
 export const AlignEndVerticalIcon = icon(AlignEndVertical)
@@ -255,6 +272,7 @@ export const AlignRightIcon = icon(AlignRight)
 export const AlignJustifyIcon = icon(AlignJustify)
 export const LinkIcon = icon(Link2)
 export const UnlinkIcon = icon(Unlink)
+export const UnplugIcon = icon(Unplug)
 /** Lucide dropped its brand marks; this is its last GitHub outline, kept on
  *  the same grid and stroke as the rest of the set. */
 export function GithubIcon(props: IconProps) {
@@ -298,6 +316,8 @@ export const PageIcon = icon(File)
 /** a PDF document, the Export modal's PDF destination */
 export const PdfIcon = icon(FileText)
 export const BoxIcon = icon(Square)
+export const Grid2x2Icon = icon(Grid2x2)
+export const GripVerticalIcon = icon(GripVertical)
 export const TextIcon = icon(Type)
 export const ImageIcon = icon(Image)
 export const VectorIcon = icon(PenTool)
@@ -310,6 +330,8 @@ export const GridIcon = icon(LayoutGrid)
 export const ListIcon = icon(Menu)
 export const UserIcon = icon(User)
 export const UsersIcon = icon(Users)
+/** a user group: a named set of a workspace's members */
+export const GroupIcon = icon(UsersRound)
 export const BotIcon = icon(Bot)
 export const ClockIcon = icon(Clock)
 /** a prototype interaction's delay */
@@ -339,6 +361,7 @@ export const MoonIcon = icon(Moon)
 export const FolderIcon = icon(Folder)
 export const BookOpenIcon = icon(BookOpen)
 export const SlidersIcon = icon(SlidersHorizontal)
+export const SlidersVerticalIcon = icon(SlidersVertical)
 /** How a prototype screen is scaled to the viewer (the player's scaling menu). */
 export const ScalingIcon = icon(Scaling)
 export const PointerIcon = icon(MousePointer2)
@@ -353,6 +376,8 @@ export const EditIcon = icon(Pencil)
 export const EyeIcon = icon(Eye)
 export const EyeClosedIcon = icon(EyeOff)
 export const CircleIcon = icon(Circle)
+/** a part of the page failed to draw (ErrorFallback) */
+export const AlertIcon = icon(CircleAlert)
 /** a web page — the import-a-site tool, and the community gallery */
 export const WebIcon = icon(Globe)
 /** a live app broadcasting its screens — the design-sync import */
@@ -370,8 +395,11 @@ export const WorkflowIcon = icon(Workflow)
 export const ServerIcon = icon(Server)
 /** integrations: building blocks */
 export const BlocksIcon = icon(Blocks)
-/* a component's main and its instances, the one glyph that marks them */
+/** a component's main, and components in general (the Components tab, the toolbar): four diamonds */
 export const ComponentIcon = icon(LucideComponent)
+export const MegaphoneIcon = icon(Megaphone)
+/** an instance of a component: one hollow diamond, as Figma marks it, so it never reads as the main */
+export const InstanceIcon = icon(Diamond)
 /** connect an agent: a plus in a ring */
 export const CirclePlusIcon = icon(CirclePlus)
 /** import: the arrow entering from above */
@@ -385,11 +413,18 @@ export const PrototypeIcon = icon(MousePointerClick)
 export const EditModeIcon = icon(PencilRuler)
 export const PrototypeModeIcon = icon(Route)
 export const FlowStartIcon = icon(Flag)
+/** Close overlay: the boxed X of a prototype's close action. */
+export const CloseOverlayIcon = icon(SquareX)
 export const HotspotIcon = icon(SquareMousePointer)
+/** the player's full screen, and its way back */
+export const FullScreenIcon = icon(Maximize)
+export const ExitFullScreenIcon = icon(Minimize)
 /** review comments: the square bubble */
 export const MessageSquareIcon = icon(MessageSquare)
 /** draft a page: a page skeleton */
 export const LayoutTemplateIcon = icon(LayoutTemplate)
+export const CompassIcon = icon(Compass)
+export const AppWindowIcon = icon(AppWindow)
 
 /* the plan and upgrade surfaces */
 export const RocketIcon = icon(Rocket)

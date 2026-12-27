@@ -1,16 +1,13 @@
 import { posthog } from './posthog'
 
 /** The control an export started from. */
-export type ExportSource = 'export_modal' | 'frame_menu' | 'inspector' | 'element_menu' | 'element_panel'
-
-/** Where an export went. */
-export type ExportDestination = 'png' | 'jpg' | 'svg' | 'pdf'
+export type ExportSource = 'export_modal' | 'frame_menu' | 'inspector' | 'element_menu' | 'element_panel' | 'shortcut'
 
 /** One export, whichever control started it, as `frames_exported`: where it
  *  went, how many frames, whether it was a whole frame or one element, and
  *  which control asked. */
 export function trackExport(
-  destination: ExportDestination,
+  destination: string,
   frameCount: number,
   source: ExportSource,
   target: 'frame' | 'element' = 'frame',

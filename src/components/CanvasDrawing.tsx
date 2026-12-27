@@ -1,12 +1,27 @@
-import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type RefObject,
+} from 'react'
+import type { Frame } from '../../shared/types'
 import { useStore } from '../lib/store'
+import { useCamera } from '../lib/camera'
+import { currentPageCanvas } from '../lib/pages'
+import { commentsVerdict, htmlVerdict, shapesInside } from '../lib/canvasGroups'
 import { isDrawingTool, resolvePointerAction, type DrawingTool } from '../lib/tools'
 import { gesture } from '../lib/gesture'
+import { endOpenTextEdit, textEditUnder } from '../lib/textToolTarget'
 import { visibleGuides } from '../lib/guides'
+import { printSnapGuides } from '../lib/printGuides'
 import { snapPointToGuides } from '../lib/snap'
 import { isTypingTarget } from '../lib/keys'
 import { useT } from '../lib/i18n'
 import { usePaper } from '../lib/paper'
+import { Textarea } from './ui/textarea'
 import {
   defaultDrawing,
   drawingBounds,
@@ -26,21 +41,29 @@ interface Draft {
   drawing: Drawing
   target: DrawingTarget
   typing?: boolean
+  /* a frame dragged out takes in the shapes it encloses; a click-placed one does not */
+  wrap?: boolean
+  /* the shape checks a frame drag asks on every move, cached by frame html
+     for the gesture so a move only redoes the cheap geometry */
+  verdicts?: Map<string, { html: string; verdict: ReturnType<typeof htmlVerdict> }>
 }
 
 /** Stage owns the pointer capture, including presses over a frame's shield.
  *  The preview lives in world space, so pan/zoom use the same transform as frames. */
-export function useCanvasDrawing(stage: RefObject<HTMLDivElement>) {
+export function useCanvasDrawing(stage: RefObject<HTMLDivElement | null>) {
   const [draft, renderDraft] = useState<Draft | null>(null)
   const draftRef = useRef<Draft | null>(null)
   const cleanup = useRef<(() => void) | null>(null)
   const lastPathPress = useRef(0)
+  /* the press a Text tool click's question to its frame belongs to */
+  const textPress = useRef(0)
   const [hover, setHover] = useState<(Point & { unsnapped?: boolean }) | null>(null)
   const setDraft = useCallback((value: Draft | null) => {
     draftRef.current = value
     renderDraft(value)
   }, [])
   const cancel = useCallback(() => {
+    textPress.current += 1
     cleanup.current?.()
     cleanup.current = null
     lastPathPress.current = 0
@@ -59,7 +82,7 @@ export function useCanvasDrawing(stage: RefObject<HTMLDivElement>) {
       cancel()
       useStore.getState().setTool('select')
       if (drawing.tool === 'text' && !drawing.text?.trim()) return
-      void saveDrawing(drawing, current.target)
+      void saveDrawing(drawing, current.target, { wrap: current.wrap })
     },
     [cancel],
   )
@@ -120,22 +143,16 @@ export function useCanvasDrawing(stage: RefObject<HTMLDivElement>) {
 
   function toWorld(clientX: number, clientY: number): Point {
     const rect = stage.current!.getBoundingClientRect()
-    const vp = useStore.getState().viewport
+    const vp = useCamera.getState().viewport
     return { x: (clientX - rect.left - vp.x) / vp.zoom, y: (clientY - rect.top - vp.y) / vp.zoom }
   }
-  /** The world point under the pointer, pulled onto the ruler guides unless
-   *  Alt is held — the same bypass as the pen's anchor snapping. */
-  function snappedWorld(ev: { clientX: number; clientY: number; altKey: boolean }): Point {
-    const at = toWorld(ev.clientX, ev.clientY)
-    return ev.altKey ? at : snapPointToGuides(at, visibleGuides(), useStore.getState().viewport.zoom)
-  }
-
   function onPointerDown(e: ReactPointerEvent<HTMLDivElement>) {
     if ((e.target as Element).closest('[data-comment-ui]')) {
       cancel()
       return
     }
-    if ((e.target as Element).closest('[data-drawing-input], [data-ruler]')) return
+    /* a failed frame's Retry card (FrameFailed) is a button, not the board */
+    if ((e.target as Element).closest('[data-drawing-input], [data-ruler], [data-slot="error-fallback"]')) return
     if (!e.isPrimary || gesture.pinching) {
       if (!draftRef.current?.typing) cancel()
       return
@@ -159,13 +176,23 @@ export function useCanvasDrawing(stage: RefObject<HTMLDivElement>) {
       finish()
       return
     }
-    const start = snappedWorld(e)
-    const target = draftRef.current?.target ?? drawingTarget(start, tool)
+    /* a press outside the text being edited ends the edit, and nothing more */
+    if (tool === 'text' && endOpenTextEdit()) return
+    const origin = toWorld(e.clientX, e.clientY)
+    const target = draftRef.current?.target ?? drawingTarget(origin, tool)
     if (!target) return
+    const printGuides = printSnapGuides(s.canvas?.frames.find((frame) => frame.id === target.frameId))
+    function snappedWorld(ev: { clientX: number; clientY: number; altKey: boolean }): Point {
+      const at = toWorld(ev.clientX, ev.clientY)
+      return ev.altKey
+        ? at
+        : snapPointToGuides(at, [...visibleGuides(), ...printGuides], useCamera.getState().viewport.zoom)
+    }
+    const start = snappedWorld(e)
     s.setFollowing(null)
     if (tool === 'path') {
       const points = draftRef.current?.drawing.points ?? []
-      const zoom = s.viewport.zoom
+      const zoom = useCamera.getState().viewport.zoom
       /* the path's own anchors pull harder than the guides do */
       const snapped = e.altKey ? null : nearestPathAnchor(points, toWorld(e.clientX, e.clientY), zoom)
       const placed = snapped === null ? start : { x: points[snapped]!.x, y: points[snapped]!.y }
@@ -194,7 +221,7 @@ export function useCanvasDrawing(stage: RefObject<HTMLDivElement>) {
         const at = toWorld(ev.clientX, ev.clientY)
         let dx = at.x - start.x
         let dy = at.y - start.y
-        if (Math.hypot(dx, dy) * useStore.getState().viewport.zoom < 3) return
+        if (Math.hypot(dx, dy) * useCamera.getState().viewport.zoom < 3) return
         if (ev.shiftKey) {
           const angle = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4)
           const length = Math.hypot(dx, dy)
@@ -230,7 +257,17 @@ export function useCanvasDrawing(stage: RefObject<HTMLDivElement>) {
     }
     cancel()
     const drawTool: DrawingTool = tool
-    setDraft({ target, drawing: drawingBounds(tool, start, start) })
+    /* the Text tool on a text layer edits it rather than drawing a new text
+       over it: the frame under the press is asked what is there now (the
+       hover's outline may be from another spot, or there may be none yet, as
+       on a first tap), and a click waits on its answer before drawing */
+    const press = textPress.current
+    const textUnder = tool === 'text' ? textEditUnder(e.clientX, e.clientY).catch(() => null) : Promise.resolve(null)
+    setDraft({
+      target,
+      drawing: drawingBounds(tool, start, start),
+      verdicts: tool === 'frame' ? new Map() : undefined,
+    })
     const el = e.currentTarget
     const pointerId = e.pointerId
     el.setPointerCapture(pointerId)
@@ -240,18 +277,28 @@ export function useCanvasDrawing(stage: RefObject<HTMLDivElement>) {
       setDraft({
         target: target!,
         drawing: drawingBounds(drawTool, start, snappedWorld(ev), ev.shiftKey),
+        verdicts: draftRef.current?.verdicts,
       })
     }
     function up(ev: PointerEvent) {
       if (ev.pointerId !== pointerId) return
       if (gesture.pinching) return cancel()
       const end = snappedWorld(ev)
-      const clicked = Math.hypot(end.x - start.x, end.y - start.y) * useStore.getState().viewport.zoom < 3
+      const clicked = Math.hypot(end.x - start.x, end.y - start.y) * useCamera.getState().viewport.zoom < 3
       const drawing = clicked ? defaultDrawing(drawTool, start) : drawingBounds(drawTool, start, end, ev.shiftKey)
       cleanup.current?.()
       cleanup.current = null
       if (drawing.width < 1 || drawing.height < 1) return cancel()
-      setDraft({ target: target!, drawing, typing: tool === 'text' })
+      if (drawTool === 'text' && clicked) {
+        void textUnder.then((editText) => {
+          if (textPress.current !== press) return
+          if (!editText) return setDraft({ target: target!, drawing, typing: true, wrap: false })
+          cancel()
+          editText()
+        })
+        return
+      }
+      setDraft({ target: target!, drawing, typing: tool === 'text', wrap: !clicked })
       if (tool !== 'text') finish()
     }
     function cancelled(ev: PointerEvent) {
@@ -270,23 +317,52 @@ export function useCanvasDrawing(stage: RefObject<HTMLDivElement>) {
     el.addEventListener('lostpointercapture', cancelled)
   }
 
+  /* while a frame is being dragged out, each shape it would take in gets a
+     brand outline so the user sees what goes inside */
+  const cues = useMemo(() => {
+    const d = draft?.drawing
+    if (!draft || !d || d.tool !== 'frame' || draft.wrap !== undefined) return null
+    const verdicts = draft.verdicts ?? new Map()
+    const probe = (frame: Frame) => {
+      /* the html reads are cached for the gesture; the comment check runs
+         fresh over them — a comment left mid-drag still keeps the shape out */
+      const cached = verdicts.get(frame.id)
+      const verdict = cached?.html === frame.html ? cached.verdict : htmlVerdict(frame)
+      if (cached?.html !== frame.html) verdicts.set(frame.id, { html: frame.html, verdict })
+      return commentsVerdict(frame, verdict)
+    }
+    return shapesInside(currentPageCanvas()?.frames ?? [], d, draft.target.pageId, probe).shapes
+  }, [draft])
   const preview = draft && (
-    <DrawingPreview
-      draft={draft}
-      hover={hover}
-      onText={(text, height) => setDraft({ ...draft, drawing: { ...draft.drawing, text, height } })}
-      onFinish={() => finish()}
-    />
+    <>
+      <DrawingPreview
+        draft={draft}
+        hover={hover}
+        onText={(text, height) => setDraft({ ...draft, drawing: { ...draft.drawing, text, height } })}
+        onFinish={() => finish()}
+      />
+      {cues?.map((f) => (
+        <div
+          key={f.id}
+          data-frame-cue
+          className="pointer-events-none absolute [box-shadow:0_0_0_calc(1px/var(--zoom,1))_var(--brand)]"
+          style={{ left: f.x, top: f.y, width: f.width, height: f.height }}
+        />
+      ))}
+    </>
   )
-  const penZoom = useStore((s) => s.viewport.zoom)
   /* what the pen's badge says a press would do: close the path, land on an
-     anchor it already placed, or just add the next point */
-  const penCursor = (() => {
-    const points = draft?.drawing.tool === 'path' ? (draft.drawing.points ?? []) : []
-    const snapped = hover && !hover.unsnapped && points.length ? nearestPathAnchor(points, hover, penZoom) : null
+     anchor it already placed, or just add the next point. The answer depends
+     on the zoom, so it is worked out inside the selector: the Stage, which
+     calls this hook, renders again only when the badge changes, never on a
+     zoom step alone */
+  const penPoints = draft?.drawing.tool === 'path' ? (draft.drawing.points ?? []) : []
+  const penCursor = useCamera((s) => {
+    const snapped =
+      hover && !hover.unsnapped && penPoints.length ? nearestPathAnchor(penPoints, hover, s.viewport.zoom) : null
     if (snapped === null) return 'pen' as const
-    return snapped === 0 && points.length >= 2 ? ('pen-close' as const) : ('pen-anchor' as const)
-  })()
+    return snapped === 0 && penPoints.length >= 2 ? ('pen-close' as const) : ('pen-anchor' as const)
+  })
   return {
     preview,
     penCursor,
@@ -322,14 +398,19 @@ function DrawingPreview({
   onText: (text: string, height: number) => void
   onFinish: () => void
 }) {
-  const zoom = useStore((s) => s.viewport.zoom)
+  const d = draft.drawing
+  /* the anchor the pointer snaps to depends on the zoom, so it is worked out
+     inside the selector: a zoom step renders this only when the anchor changes */
+  const snapped = useCamera((s) =>
+    d.tool === 'path' && hover && !hover.unsnapped ? nearestPathAnchor(d.points ?? [], hover, s.viewport.zoom) : null,
+  )
   const t = useT()
   const paper = usePaper()
-  const d = draft.drawing
   const ink = drawingInk(draft.target, paper.tone)
   if (draft.typing)
     return (
-      <textarea
+      <Textarea
+        variant="bare"
         data-drawing-input
         aria-label={t('stage.textInputLabel')}
         autoFocus
@@ -339,7 +420,7 @@ function DrawingPreview({
         onBlur={onFinish}
         /* the box is see-through, like the text it becomes: the ring and the
            placeholder are all that mark it on the canvas */
-        className="absolute z-30 resize-none border-0 bg-transparent p-0 outline-2 outline-brand placeholder:text-ink-faint"
+        className="absolute z-30 outline-solid outline-2 outline-brand"
         style={{
           color: ink,
           left: d.x,
@@ -353,7 +434,6 @@ function DrawingPreview({
     )
   if (d.tool === 'path') {
     const points = d.points ?? []
-    const snapped = hover && !hover.unsnapped ? nearestPathAnchor(points, hover, zoom) : null
     const closing = snapped === 0 && points.length >= 2
     const at = snapped === null ? hover : { x: points[snapped]!.x, y: points[snapped]!.y }
     const preview = pathDrawing(at && !d.closed && !closing ? [...points, at] : points, d.closed || closing)
@@ -414,6 +494,11 @@ function DrawingPreview({
       </svg>
     )
   }
+  return <DraftBox d={d} />
+}
+
+/* the draft's outline box: the ring and fill each tool previews with */
+function DraftBox({ d }: { d: Drawing }) {
   return (
     <div
       className="pointer-events-none absolute z-20 [box-shadow:0_0_0_calc(1px/var(--zoom,1))_var(--brand)]"
@@ -422,7 +507,9 @@ function DrawingPreview({
         top: d.y,
         width: d.width,
         height: d.height,
-        background: d.tool === 'frame' ? '#fff' : d.tool === 'text' ? 'transparent' : DRAWING_FILL,
+        /* a frame being drawn is only its outline, as in Figma: its white
+           lands with the frame on release, never covering what is behind */
+        background: d.tool === 'frame' || d.tool === 'text' ? 'transparent' : DRAWING_FILL,
         borderRadius: d.tool === 'circle' ? '50%' : 0,
       }}
     />

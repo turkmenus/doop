@@ -1,12 +1,13 @@
-import { COMPONENT_ATTR, INSTANCE_ATTR, OVERRIDES_ATTR } from '../../shared/components'
-import { ELEMENT_ID_ATTR, newElementId } from '../../shared/elementId'
+import type { WireComponentDef } from '../../shared/components'
+import { newElementId } from '../../shared/elementId'
 import { holdsPlaced } from './groupLayout'
+import { DOOP_ATTR } from '../../shared/doopAttrs'
 
 /**
  * The Layers panel's view of a frame: the element tree of its HTML, parsed
  * on the parent side (the iframe is sandboxed, so the panel cannot walk the
  * live document). Every node carries the same selector the frame runtime
- * produces for it (frameRuntime.ts cssPath), which is what lets a row in the
+ * produces for it (cssPath in src/frame-runtime/geometry.ts), which is what lets a row in the
  * panel and an outline in the frame refer to the same element.
  */
 
@@ -26,6 +27,8 @@ export interface LayerNode {
   locked: boolean
   /** a component's main, or an instance of one */
   component?: 'main' | 'instance'
+  /** Nested inside a linked placement, including a nested instance root. */
+  internal?: true
   /** which component, for the row to show its name */
   componentId?: string
   /** the label is a name given in the Layers panel, not one read off the element */
@@ -35,11 +38,6 @@ export interface LayerNode {
   namedParts?: string[]
   children: LayerNode[]
 }
-
-/** The attribute a locked layer carries in the frame's HTML. It travels with
- *  the markup, so every collaborator (and agent) sees the same lock. */
-export const LOCK_ATTR = 'data-doop-locked'
-export const NAME_ATTR = 'data-doop-name'
 
 /* markup that renders nothing of its own has no place in a layer list */
 const HIDDEN_TAGS = new Set(['SCRIPT', 'STYLE', 'LINK', 'META', 'TITLE', 'NOSCRIPT', 'TEMPLATE', 'BR', 'WBR'])
@@ -125,9 +123,22 @@ export function findLayer(nodes: LayerNode[], selector: string): LayerNode | nul
   return null
 }
 
+/** The layer as an export names it: by the Layers panel's name for it. */
+export function elementExportTarget(frame: { html: string }, selector: string): { selector: string; name: string } {
+  const node = findLayer(buildLayerTree(frame.html), selector)
+  return { selector, name: node ? layerName(node) : 'element' }
+}
+
 /** The name a node shows for itself: "aside.rail", "#nav", or its text. */
 export function layerName(node: LayerNode): string {
   return node.detail ? `${node.tag}${node.detail}` : node.label
+}
+
+/** What a component's main or instance is called in the panel: the component's name, unless the instance has a name
+ *  of its own. A name inherited from the main is not its own; `rootKey` is the component's `rootPartKey`. */
+export function componentRowName(node: LayerNode, component: { name: string }, rootKey: string | undefined): string {
+  const own = node.component === 'instance' && !!rootKey && !!node.namedParts?.includes(rootKey)
+  return own ? node.label : component.name
 }
 
 export function ancestorsOf(nodes: LayerNode[], selector: string): LayerNode[] | null {
@@ -153,9 +164,10 @@ function detailOf(el: Element): string {
   return cls ? '.' + cls : ''
 }
 
-function toNode(el: Element): LayerNode {
-  const node = defaultNode(el)
-  const name = el.getAttribute(NAME_ATTR)?.trim()
+function toNode(el: Element, internal: boolean): LayerNode {
+  const node = defaultNode(el, internal)
+  if (internal) node.internal = true
+  const name = el.getAttribute(DOOP_ATTR.name)?.trim()
   if (!name) return node
   const namedParts = nameOverrides(el)
   return { ...node, label: name, detail: '', named: true, ...(namedParts.length ? { namedParts } : {}) }
@@ -165,37 +177,37 @@ function toNode(el: Element): LayerNode {
  *  main carries is rendered onto every instance too, so the attribute alone
  *  cannot tell an instance's own name from an inherited one. */
 function nameOverrides(el: Element): string[] {
-  if (!el.hasAttribute(INSTANCE_ATTR)) return []
+  if (!el.hasAttribute(DOOP_ATTR.instance)) return []
   try {
-    const parts: unknown = JSON.parse(el.getAttribute(OVERRIDES_ATTR) ?? '{}')
+    const parts: unknown = JSON.parse(el.getAttribute(DOOP_ATTR.overrides) ?? '{}')
     if (!parts || typeof parts !== 'object') return []
     return Object.entries(parts as Record<string, { attrs?: Record<string, unknown> } | null>)
-      .filter(([, part]) => typeof part?.attrs?.[NAME_ATTR] === 'string')
+      .filter(([, part]) => typeof part?.attrs?.[DOOP_ATTR.name] === 'string')
       .map(([key]) => key)
   } catch {
     return []
   }
 }
 
-function defaultNode(el: Element): LayerNode {
+function defaultNode(el: Element, internal: boolean): LayerNode {
   const tag = el.tagName.toLowerCase()
-  const drawingName = el.hasAttribute('data-doop-drawing') ? el.getAttribute('data-name') : null
+  const drawingName = el.hasAttribute(DOOP_ATTR.drawing) ? el.getAttribute('data-name') : null
   const base = {
     selector: elementPath(el),
     tag,
     detail: drawingName ? '' : detailOf(el),
-    hidden: el.hasAttribute(HIDDEN_ATTR),
-    locked: el.hasAttribute(LOCK_ATTR),
-    ...(el.hasAttribute(COMPONENT_ATTR)
-      ? { component: 'main' as const, componentId: el.getAttribute(COMPONENT_ATTR) ?? '' }
-      : el.hasAttribute(INSTANCE_ATTR)
-        ? { component: 'instance' as const, componentId: el.getAttribute(INSTANCE_ATTR) ?? '' }
+    hidden: el.hasAttribute(DOOP_ATTR.hidden),
+    locked: el.hasAttribute(DOOP_ATTR.locked),
+    ...(el.hasAttribute(DOOP_ATTR.component)
+      ? { component: 'main' as const, componentId: el.getAttribute(DOOP_ATTR.component) ?? '' }
+      : el.hasAttribute(DOOP_ATTR.instance)
+        ? { component: 'instance' as const, componentId: el.getAttribute(DOOP_ATTR.instance) ?? '' }
         : {}),
   }
   if (el.namespaceURI === 'http://www.w3.org/2000/svg')
     return { ...base, label: drawingName ?? 'svg', kind: 'svg', children: [] }
   if (IMAGE_TAGS.has(el.tagName)) return { ...base, label: drawingName ?? tag, kind: 'image', children: [] }
-  const children = layerChildren(el)
+  const children = layerChildren(el, internal || el.hasAttribute(DOOP_ATTR.instance))
   const text = ownText(el)
   if (children.length === 0 && text) {
     return { ...base, label: text.length > 60 ? text.slice(0, 57) + '…' : text, detail: '', kind: 'text', children }
@@ -203,11 +215,11 @@ function defaultNode(el: Element): LayerNode {
   return { ...base, label: drawingName ?? tag, kind: 'box', children }
 }
 
-function layerChildren(el: Element): LayerNode[] {
+function layerChildren(el: Element, internal = false): LayerNode[] {
   const out: LayerNode[] = []
   for (const child of el.children) {
     /* an imported file's gradients and clips ride in a hidden defs host */
-    if (!HIDDEN_TAGS.has(child.tagName) && !child.hasAttribute('data-doop-defs')) out.push(toNode(child))
+    if (!HIDDEN_TAGS.has(child.tagName) && !child.hasAttribute(DOOP_ATTR.defs)) out.push(toNode(child, internal))
   }
   return out
 }
@@ -215,21 +227,83 @@ function layerChildren(el: Element): LayerNode[] {
 /** The frame's layer tree: the body's children, in document order. */
 export function buildLayerTree(html: string): LayerNode[] {
   if (!html) return []
-  const doc = new DOMParser().parseFromString(html, 'text/html')
-  return layerChildren(doc.body)
+  return layerChildren(readDocument(html).body)
 }
 
-/** Keep the nodes whose label or detail matches `query`, plus their ancestors. */
-export function filterLayers(nodes: LayerNode[], query: string): LayerNode[] {
-  const q = query.trim().toLowerCase()
-  if (!q) return nodes
-  const out: LayerNode[] = []
-  for (const n of nodes) {
-    const children = filterLayers(n.children, q)
-    const hit = n.label.toLowerCase().includes(q) || n.detail.toLowerCase().includes(q) || n.tag.includes(q)
-    if (hit || children.length) out.push({ ...n, children: hit ? n.children : children })
+/* Every view of one frame's layers (the Layers panel, the element panel, the
+   composer's chip) reads the same tree, built once per change of the frame's
+   HTML. One tree per frame, its current HTML's. The trees a view holds (the
+   Layers panel: the frames its last walk read, open or searched) stay, since its
+   rows keep them alive anyway; the others go, least recently read first, once
+   the HTML they were built from passes the budget: a tree weighs about twice
+   that HTML, so trees no view holds weigh some 8 MB at most however many frames
+   a canvas has. A walk drops nothing until it ends, and a read drops only after
+   building a tree: a hit costs no scan of the others. Nothing changes a tree
+   once built. */
+const TREE_HTML_BUDGET = 4 * 1024 * 1024
+const trees = new Map<string, { html: string; tree: LayerNode[] }>()
+const holds = new Map<string, Set<string>>()
+let holding: Set<string> | null = null
+
+/** `buildLayerTree` of the frame's HTML, shared with every other reader of it. */
+export function layerTreeOf(frame: { id: string; html: string }): LayerNode[] {
+  const hit = trees.get(frame.id)
+  trees.delete(frame.id)
+  holding?.add(frame.id)
+  if (hit?.html === frame.html) {
+    trees.set(frame.id, hit)
+    return hit.tree
   }
-  return out
+  const tree = buildLayerTree(frame.html)
+  trees.set(frame.id, { html: frame.html, tree })
+  if (!holding) dropUnheldTrees(frame.id)
+  return tree
+}
+
+/** Runs `read`, then holds the trees it read for `holder` in place of what it held before. */
+export function holdingLayerTrees<T>(holder: string, read: () => T): T {
+  const ids = new Set<string>()
+  holding = ids
+  try {
+    return read()
+  } finally {
+    holding = null
+    holds.set(holder, ids)
+    dropUnheldTrees()
+  }
+}
+
+export function releaseLayerTrees(holder: string) {
+  holds.delete(holder)
+  dropUnheldTrees()
+}
+
+/** Drops the least recently read trees no view holds until their HTML is within the budget. */
+function dropUnheldTrees(justRead?: string) {
+  const held = new Set<string>()
+  for (const ids of holds.values()) for (const id of ids) held.add(id)
+  const unheld = [...trees].filter(([id]) => !held.has(id))
+  let over = unheld.reduce((sum, [, entry]) => sum + entry.html.length, -TREE_HTML_BUDGET)
+  for (const [id, entry] of unheld) {
+    if (over <= 0) break
+    if (id === justRead) continue
+    trees.delete(id)
+    over -= entry.html.length
+  }
+}
+
+/* The last document parsed for reading, so the questions a panel or a menu asks
+   about one frame (hidden? locked? holds text?) and the tree built from it share
+   one parse. One document only: it weighs about four times its HTML. */
+let lastRead: { html: string; doc: Document } | null = null
+
+/** A parsed document of `html` to read from, shared with every other reader:
+ *  never change it. A change goes through `parse`, which gives its own. */
+export function readDocument(html: string): Document {
+  if (lastRead?.html === html) return lastRead.doc
+  const doc = parse(html)
+  lastRead = { html, doc }
+  return doc
 }
 
 function parse(html: string): Document {
@@ -251,11 +325,11 @@ function find(doc: Document, selector: string): Element | null {
 }
 
 export function elementHtml(html: string, selector: string): string | null {
-  return find(parse(html), selector)?.outerHTML ?? null
+  return find(readDocument(html), selector)?.outerHTML ?? null
 }
 
 export function elementName(html: string, selector: string): string | null {
-  return find(parse(html), selector)?.getAttribute(NAME_ATTR) ?? null
+  return find(readDocument(html), selector)?.getAttribute(DOOP_ATTR.name) ?? null
 }
 
 /** Compare a queued rename's document while allowing earlier renames to
@@ -263,20 +337,20 @@ export function elementName(html: string, selector: string): string | null {
  *  change can invalidate positional paths. */
 export function htmlWithoutLayerNames(html: string): string {
   const doc = parse(html)
-  for (const el of doc.querySelectorAll(`[${NAME_ATTR}]`)) el.removeAttribute(NAME_ATTR)
-  for (const el of doc.querySelectorAll(`[${ELEMENT_ID_ATTR}]`)) el.removeAttribute(ELEMENT_ID_ATTR)
+  for (const el of doc.querySelectorAll(`[${DOOP_ATTR.name}]`)) el.removeAttribute(DOOP_ATTR.name)
+  for (const el of doc.querySelectorAll(`[${DOOP_ATTR.id}]`)) el.removeAttribute(DOOP_ATTR.id)
   return serialize(doc)
 }
 
 /** The `data-doop-id` the element at `selector` carries, or null. */
 export function elementIdAt(html: string, selector: string): string | null {
-  return find(parse(html), selector)?.getAttribute(ELEMENT_ID_ATTR) ?? null
+  return find(readDocument(html), selector)?.getAttribute(DOOP_ATTR.id) ?? null
 }
 
 /** An element id no element in `html` carries yet. */
 export function freshElementId(html: string): string {
   let id = newElementId()
-  while (html.includes(`${ELEMENT_ID_ATTR}="${id}"`)) id = newElementId()
+  while (html.includes(`${DOOP_ATTR.id}="${id}"`)) id = newElementId()
   return id
 }
 
@@ -286,7 +360,7 @@ export function clearElementId(html: string, selector: string): string | null {
   const doc = parse(html)
   const el = find(doc, selector)
   if (!el) return null
-  el.removeAttribute(ELEMENT_ID_ATTR)
+  el.removeAttribute(DOOP_ATTR.id)
   return serialize(doc)
 }
 
@@ -297,9 +371,9 @@ export function setElementName(html: string, selector: string, name: string | nu
   const doc = parse(html)
   const el = find(doc, selector)
   if (!el) return null
-  if (name === null) el.removeAttribute(NAME_ATTR)
-  else el.setAttribute(NAME_ATTR, name)
-  if (stamp && !el.hasAttribute(ELEMENT_ID_ATTR)) el.setAttribute(ELEMENT_ID_ATTR, stamp)
+  if (name === null) el.removeAttribute(DOOP_ATTR.name)
+  else el.setAttribute(DOOP_ATTR.name, name)
+  if (stamp && !el.hasAttribute(DOOP_ATTR.id)) el.setAttribute(DOOP_ATTR.id, stamp)
   return serialize(doc)
 }
 
@@ -308,9 +382,9 @@ export function setElementName(html: string, selector: string, name: string | nu
  *  element's own attribute only (what a toggle flips). A selector that no
  *  longer resolves is not locked (there is nothing to protect). */
 export function isElementLocked(html: string, selector: string, own = false): boolean {
-  const el = find(parse(html), selector)
+  const el = find(readDocument(html), selector)
   if (!el) return false
-  return own ? el.hasAttribute(LOCK_ATTR) : !!el.closest(`[${LOCK_ATTR}]`)
+  return own ? el.hasAttribute(DOOP_ATTR.locked) : !!el.closest(`[${DOOP_ATTR.locked}]`)
 }
 
 /** The frame's HTML with the element's own lock set or cleared, or null when
@@ -319,8 +393,8 @@ export function setElementLocked(html: string, selector: string, locked: boolean
   const doc = parse(html)
   const el = find(doc, selector)
   if (!el) return null
-  if (locked) el.setAttribute(LOCK_ATTR, 'true')
-  else el.removeAttribute(LOCK_ATTR)
+  if (locked) el.setAttribute(DOOP_ATTR.locked, 'true')
+  else el.removeAttribute(DOOP_ATTR.locked)
   return serialize(doc)
 }
 
@@ -348,6 +422,20 @@ function inDocumentOrder(els: Element[]): Element[] {
   return outermost(els).sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1))
 }
 
+/** The selectors in document order, outermost only: a picked element
+ *  inside another picked one folds into it. Null when any selector does
+ *  not resolve. */
+export function outermostSelectors(html: string, selectors: string[]): string[] | null {
+  const doc = parse(html)
+  const selectorOf = new Map<Element, string>()
+  for (const sel of selectors) {
+    const el = find(doc, sel)
+    if (!el) return null
+    if (!selectorOf.has(el)) selectorOf.set(el, sel)
+  }
+  return inDocumentOrder([...selectorOf.keys()]).map((el) => selectorOf.get(el)!)
+}
+
 /** What became of the element `selector` names in `before` in `after`, a
  *  later save of the same frame: `kept` or `gone` when that can be shown,
  *  `unsure` when it cannot. Its markup missing proves nothing (an edit to its
@@ -360,9 +448,9 @@ export function elementFate(before: string, after: string, selector: string): 'k
   if (!el) return 'unsure'
   if (after.includes(el.outerHTML)) return 'kept'
   const doc = parse(after)
-  const id = el.getAttribute(ELEMENT_ID_ATTR)
+  const id = el.getAttribute(DOOP_ATTR.id)
   if (id)
-    return [...doc.querySelectorAll(`[${ELEMENT_ID_ATTR}]`)].some((e) => e.getAttribute(ELEMENT_ID_ATTR) === id)
+    return [...doc.querySelectorAll(`[${DOOP_ATTR.id}]`)].some((e) => e.getAttribute(DOOP_ATTR.id) === id)
       ? 'kept'
       : 'gone'
   const shape = shapeOf(el)
@@ -404,16 +492,13 @@ export function replaceElement(html: string, selector: string, outerHtml: string
 /* The Layers panel's eye on an element. The element stays in the markup,
    marked and switched off with an inline display — so the live frame, every
    export and an agent's screenshot agree it is not there, with no runtime
-   rule to carry around. */
-export const HIDDEN_ATTR = 'data-doop-hidden'
-/* the inline display it had before — value, and "!important" when it
-   carried one — so showing it again puts exactly that back */
-const DISPLAY_ATTR = 'data-doop-display'
+   rule to carry around (DOOP_ATTR.hidden), and the inline display it had
+   before is kept beside it (DOOP_ATTR.display) to put exactly that back. */
 
 /** Whether the element is hidden; null when the selector no longer resolves. */
 export function isElementHidden(html: string, selector: string): boolean | null {
-  const el = find(parse(html), selector)
-  return el ? el.hasAttribute(HIDDEN_ATTR) : null
+  const el = find(readDocument(html), selector)
+  return el ? el.hasAttribute(DOOP_ATTR.hidden) : null
 }
 
 /** The frame's HTML with the element hidden or shown — the input itself
@@ -424,19 +509,19 @@ export function setElementHidden(html: string, selector: string, hidden: boolean
   const doc = parse(html)
   const el = find(doc, selector)
   if (!el) return null
-  if (el.hasAttribute(HIDDEN_ATTR) === hidden) return html
+  if (el.hasAttribute(DOOP_ATTR.hidden) === hidden) return html
   const { style } = el as HTMLElement
   if (hidden) {
     if (style.display) {
       const priority = style.getPropertyPriority('display')
-      el.setAttribute(DISPLAY_ATTR, priority ? `${style.display} !${priority}` : style.display)
+      el.setAttribute(DOOP_ATTR.display, priority ? `${style.display} !${priority}` : style.display)
     }
-    el.setAttribute(HIDDEN_ATTR, 'true')
+    el.setAttribute(DOOP_ATTR.hidden, 'true')
     style.setProperty('display', 'none', 'important')
   } else {
-    const prior = el.getAttribute(DISPLAY_ATTR)
-    el.removeAttribute(HIDDEN_ATTR)
-    el.removeAttribute(DISPLAY_ATTR)
+    const prior = el.getAttribute(DOOP_ATTR.display)
+    el.removeAttribute(DOOP_ATTR.hidden)
+    el.removeAttribute(DOOP_ATTR.display)
     if (prior) {
       const [value = '', priority = ''] = prior.split(' !')
       style.setProperty('display', value, priority)
@@ -466,8 +551,9 @@ export function setElementsHidden(html: string, selectors: string[], hidden: boo
 export function duplicateElements(
   html: string,
   selectors: string[],
-  /** an attribute set on every copy's root, such as a carried-style scope */
-  mark?: { name: string; value: string },
+  /** an attribute set on every copy's root, such as a carried-style scope:
+   *  one value for all, or one per copy in document order */
+  mark?: { name: string; value: string | readonly string[] },
 ): { html: string; selectors: string[]; renamed: Record<string, string> } | null {
   const doc = parse(html)
   const els = findAll(doc, selectors)
@@ -475,7 +561,11 @@ export function duplicateElements(
   const originals = inDocumentOrder(els)
   const copies = originals.map((el) => el.cloneNode(true) as Element)
   const renamed = renameIds(doc, copies)
-  if (mark) for (const copy of copies) copy.setAttribute(mark.name, mark.value)
+  if (mark)
+    copies.forEach((copy, i) => {
+      const value = typeof mark.value === 'string' ? mark.value : mark.value[i]
+      if (value !== undefined) copy.setAttribute(mark.name, value)
+    })
   originals.forEach((el, i) => el.after(copies[i]!))
   return { html: serialize(doc), selectors: copies.map(elementPath), renamed }
 }
@@ -613,7 +703,7 @@ export function placeElement(html: string, target: DropTarget, outerHtml: string
   const at = find(doc, target.selector)
   if (!at || !doc.body.contains(at)) return null
   const parent = target.place === 'inside' ? at : at.parentElement
-  if (!parent || parent === doc.documentElement || parent.closest(`[${LOCK_ATTR}]`)) return null
+  if (!parent || parent === doc.documentElement || parent.closest(`[${DOOP_ATTR.locked}]`)) return null
   if (target.place === 'inside' && !holdsChildren(at.tagName)) return null
   // Parse in the slot's own context, as insertElements does, so rows, cells
   // and SVG children keep their wrappers and namespace.
@@ -652,32 +742,43 @@ function alreadyAt(el: Element, at: Element, where: DropPlace): boolean {
   return el === (first && HIDDEN_TAGS.has(first.tagName) ? visibleSibling(first, 1) : first)
 }
 
+/* a canvas group whose last layer left goes with it, as in a design tool */
+function dropEmptyCanvasGroup(left: Element | null, parent: Element) {
+  if (left && left !== parent && left.getAttribute(DOOP_ATTR.drawing) === 'group' && !left.children.length)
+    left.remove()
+}
+
+// Keep size, rotation and scale, but let DOM order (or the box's own
+// placement) determine where it lands.
+function placeMoved(el: Element, flow: FlowPlacement) {
+  const style = (el as HTMLElement | SVGElement).style
+  placeInFlow(style, flow, el)
+  if (flow.transform !== undefined) style.setProperty('transform', flow.transform, 'important')
+  if (!el.getAttribute('style')) el.removeAttribute('style')
+}
+
+/* the saved markup is what everyone re-parses: a move the parser would
+   drop or hoist (into a void element, a <select>, a <table>) is no move */
+function keptByParse(html: string, els: Element[]): boolean {
+  const reparsed = parse(html)
+  return els.every((el) => find(reparsed, elementPath(el))?.outerHTML === el.outerHTML)
+}
+
 function move(doc: Document, el: Element, at: Element, where: DropPlace, flow?: FlowPlacement): MovedElement | null {
   if (el === at || el.contains(at)) return null
   if (alreadyAt(el, at, where) && !flow?.orderChanged && flow?.transform === undefined && !flow?.absolute) return null
   if (where === 'inside' && !holdsChildren(at.tagName)) return null
   const parent = where === 'inside' ? at : at.parentElement
-  if (!parent || parent.closest(`[${LOCK_ATTR}]`) || !doc.body.contains(parent)) return null
+  if (!parent || parent.closest(`[${DOOP_ATTR.locked}]`) || !doc.body.contains(parent)) return null
   const left = el.parentElement
   if (where === 'inside') at.prepend(el)
   else if (where === 'before') at.before(el)
   else at.after(el)
-  /* a canvas group whose last layer left goes with it, as in a design tool */
-  if (left && left !== parent && left.getAttribute('data-doop-drawing') === 'group' && !left.children.length)
-    left.remove()
-  if (flow) {
-    // Keep size, rotation and scale, but let DOM order (or the box's own
-    // placement) determine where it lands.
-    const style = (el as HTMLElement | SVGElement).style
-    placeInFlow(style, flow, el)
-    if (flow.transform !== undefined) style.setProperty('transform', flow.transform, 'important')
-    if (!el.getAttribute('style')) el.removeAttribute('style')
-  }
+  dropEmptyCanvasGroup(left, parent)
+  if (flow) placeMoved(el, flow)
   const html = serialize(doc)
   const selector = elementPath(el)
-  /* the saved markup is what everyone re-parses: a move the parser would
-     drop or hoist (into a void element, a <select>, a <table>) is no move */
-  if (find(parse(html), selector)?.outerHTML !== el.outerHTML) return null
+  if (!keptByParse(html, [el])) return null
   return { html, selector }
 }
 
@@ -696,6 +797,59 @@ export function moveElement(
   const at = find(doc, target.selector)
   if (!el || !at) return null
   return move(doc, el, at, target.place, flow)
+}
+
+/** The frame's HTML with the elements moved together, as one run in
+ *  document order, next to or into the target — what a group drag in the
+ *  rail does. A member inside another member rides along with it. `flows`
+ *  carries each member's slot placement, keyed by its selector. Null when
+ *  a selector or the target no longer resolves, the target is a member or
+ *  sits inside one, the target cannot hold them, their destination is
+ *  locked or outside the body, or nothing would change. Returns their
+ *  selectors after the move, in the order given. */
+export function moveElements(
+  html: string,
+  selectors: string[],
+  target: DropTarget,
+  flows?: ReadonlyMap<string, FlowPlacement | undefined>,
+): { html: string; selectors: string[] } | null {
+  const doc = parse(html)
+  const els: Element[] = []
+  const selectorOf = new Map<Element, string>()
+  for (const sel of selectors) {
+    const el = find(doc, sel)
+    if (!el) return null
+    els.push(el)
+    if (!selectorOf.has(el)) selectorOf.set(el, sel)
+  }
+  const at = find(doc, target.selector)
+  if (!at || !els.length) return null
+  /* a picked element inside another picked one goes with it, not on its own */
+  const members = inDocumentOrder(els)
+  if (members.some((el) => el === at || el.contains(at))) return null
+  if (target.place === 'inside' && !holdsChildren(at.tagName)) return null
+  const parent = target.place === 'inside' ? at : at.parentElement
+  if (!parent || parent.closest(`[${DOOP_ATTR.locked}]`) || !doc.body.contains(parent)) return null
+  const before = serialize(doc)
+  const left = members.map((el) => el.parentElement)
+  if (target.place === 'inside') at.prepend(...members)
+  else if (target.place === 'before') at.before(...members)
+  else {
+    let prev: Element = at
+    for (const el of members) {
+      prev.after(el)
+      prev = el
+    }
+  }
+  members.forEach((el, i) => dropEmptyCanvasGroup(left[i] ?? null, parent))
+  for (const el of members) {
+    const flow = flows?.get(selectorOf.get(el) ?? '')
+    if (flow) placeMoved(el, flow)
+  }
+  const next = serialize(doc)
+  if (next === before) return null
+  if (!keptByParse(next, members)) return null
+  return { html: next, selectors: els.map(elementPath) }
 }
 
 /** The frame's HTML with the element swapped past the layer above (-1) or
@@ -724,7 +878,7 @@ export function reorderElements(
   const els = selectors.map((sel) => find(doc, sel))
   if (els.some((el) => !el)) return null
   const set = new Set(els as Element[])
-  for (const el of set) if (!el.parentElement || el.parentElement.closest(`[${LOCK_ATTR}]`)) return null
+  for (const el of set) if (!el.parentElement || el.parentElement.closest(`[${DOOP_ATTR.locked}]`)) return null
   /* document order; a step forward is applied from the last member back, so
      a member never leaps over another */
   const ordered = [...set].sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1))
@@ -787,11 +941,11 @@ function renameIds(doc: Document, copies: Element[], clashesOnly = false): Recor
   /* a copy is a new element: the comments and links on the original stay
      the original's (a layer moving in from another frame keeps its id) */
   for (const copy of copies) {
-    for (const node of [copy, ...copy.querySelectorAll(`[${ELEMENT_ID_ATTR}]`)]) {
+    for (const node of [copy, ...copy.querySelectorAll(`[${DOOP_ATTR.id}]`)]) {
       /* a layer moving in from a duplicated frame can bring an id this
          document already holds: the element here keeps its comments */
-      const taken = doc.querySelector(`[${ELEMENT_ID_ATTR}="${CSS.escape(node.getAttribute(ELEMENT_ID_ATTR) ?? '')}"]`)
-      if (!clashesOnly || taken) node.removeAttribute(ELEMENT_ID_ATTR)
+      const taken = doc.querySelector(`[${DOOP_ATTR.id}="${CSS.escape(node.getAttribute(DOOP_ATTR.id) ?? '')}"]`)
+      if (!clashesOnly || taken) node.removeAttribute(DOOP_ATTR.id)
     }
   }
   const renamed = new Map<string, string>()
@@ -894,12 +1048,12 @@ export function groupElements(
   if (inGivenOrder && els.length !== found.length) return null
   const parent = els[0]!.parentElement
   if (!parent || els.some((el) => el.parentElement !== parent)) return null
-  if (UNWRAPPABLE_PARENTS.has(parent.tagName) || parent.closest(`[${LOCK_ATTR}]`)) return null
-  if (els.some((el) => el.hasAttribute(LOCK_ATTR))) return null
+  if (UNWRAPPABLE_PARENTS.has(parent.tagName) || parent.closest(`[${DOOP_ATTR.locked}]`)) return null
+  if (els.some((el) => el.hasAttribute(DOOP_ATTR.locked))) return null
   const svg = parent.namespaceURI === 'http://www.w3.org/2000/svg'
   const wrapper = svg ? doc.createElementNS(parent.namespaceURI, 'g') : doc.createElement('div')
-  wrapper.setAttribute(NAME_ATTR, name)
-  if (drawing && !svg) wrapper.setAttribute('data-doop-drawing', 'group')
+  wrapper.setAttribute(DOOP_ATTR.name, name)
+  if (drawing && !svg) wrapper.setAttribute(DOOP_ATTR.drawing, 'group')
   if (style && !svg) wrapper.setAttribute('style', style)
   els[0]!.before(wrapper)
   for (const el of inGivenOrder ? found : els) {
@@ -933,8 +1087,8 @@ export function ungroupElements(
       el.children.length > 0 &&
       !ownText(el) &&
       !IMAGE_TAGS.has(el.tagName) &&
-      !el.closest(`[${LOCK_ATTR}]`) &&
-      (!el.hasAttribute('data-doop-drawing') || el.getAttribute('data-doop-drawing') === 'group') &&
+      !el.closest(`[${DOOP_ATTR.locked}]`) &&
+      (!el.hasAttribute(DOOP_ATTR.drawing) || el.getAttribute(DOOP_ATTR.drawing) === 'group') &&
       !(el.parentElement && UNWRAPPABLE_PARENTS.has(el.parentElement.tagName)),
   )
   if (!groups.length) return null
@@ -1088,7 +1242,7 @@ export function replaceElementsWith(
   if (!found?.length) return null
   const els = inDocumentOrder(found)
   const first = els[0]!
-  if (els.some((el) => el === doc.body || el.closest(`[${LOCK_ATTR}]`))) return null
+  if (els.some((el) => el === doc.body || el.closest(`[${DOOP_ATTR.locked}]`))) return null
   const source = (first.parentElement ?? doc.body).cloneNode(false) as Element
   source.innerHTML = outerHtml
   if (!source.children.length) return null
@@ -1102,4 +1256,13 @@ export function replaceElementsWith(
   const reparsed = parse(next)
   if (copies.some((copy, i) => find(reparsed, paths[i]!)?.outerHTML !== copy.outerHTML)) return null
   return { html: next, selectors: paths, renamed }
+}
+
+/** The part key of a component's root. Its instances' overrides of the root sit
+ *  under it, even on a nested instance, whose own part attribute names its
+ *  place in the outer component instead. */
+export function rootPartKey(def: WireComponentDef): string | undefined {
+  const holder = document.createElement('template')
+  holder.innerHTML = def.template
+  return holder.content.firstElementChild?.getAttribute(DOOP_ATTR.part) ?? undefined
 }

@@ -78,7 +78,7 @@ fun openBrowser(context:android.content.Context,url:String) { CustomTabsIntent.B
     var email by rememberSaveable { mutableStateOf("") };var password by remember { mutableStateOf("") };var name by rememberSaveable { mutableStateOf("") }
     var register by rememberSaveable { mutableStateOf(false) };var busy by remember { mutableStateOf(false) }
     val context=LocalContext.current
-    val providers=listOf("google" to "Google","microsoft" to "Microsoft","apple" to "Apple","oidc" to (app.providers.string("displayName") ?: "SSO"))
+    val providers=listOf("google" to "Google","microsoft" to "Microsoft","github" to "GitHub","apple" to "Apple","oidc" to (app.providers.string("displayName") ?: "SSO"))
         .filter {app.providers.optBoolean(if(it.first=="oidc") "enabled" else it.first)}
     Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().verticalScroll(rememberScrollState()).padding(horizontal=28.dp),horizontalAlignment=Alignment.CenterHorizontally) {
         Column(Modifier.widthIn(max=424.dp).fillMaxWidth()) {
@@ -95,6 +95,7 @@ fun openBrowser(context:android.content.Context,url:String) { CustomTabsIntent.B
                         when(id) {
                             "google"->Image(painterResource(R.drawable.google_mark),null,Modifier.size(18.dp))
                             "microsoft"->Image(painterResource(R.drawable.microsoft_mark),null,Modifier.size(18.dp))
+                            "github"->Icon(painterResource(R.drawable.github_mark),null,Modifier.size(18.dp))
                             "apple"->Icon(painterResource(R.drawable.apple_mark),null,Modifier.size(18.dp))
                             else->Icon(DoopIcons.Key,null,Modifier.size(18.dp))
                         }
@@ -156,7 +157,7 @@ fun openBrowser(context:android.content.Context,url:String) { CustomTabsIntent.B
             items(visible,key={it.getString("id")}) { canvas ->
                 var menu by remember {mutableStateOf(false)}
                 Card(onClick={app.openBoard(canvas.getString("id"))},shape=RoundedCornerShape(12.dp),border=BorderStroke(1.dp,MaterialTheme.colorScheme.outlineVariant),colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surface)) {
-                    CanvasPreview(app.client,canvas.string("previewFrameId"),Modifier.fillMaxWidth().height(175.dp))
+                    CanvasPreview(app.client,canvas.string("previewFrameId"),canvas.optBoolean("fitPreview"),Modifier.fillMaxWidth().height(175.dp))
                     Row(Modifier.padding(start=18.dp,end=6.dp,top=12.dp,bottom=16.dp),verticalAlignment=Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text(canvas.optString("name","Untitled canvas"),fontWeight=FontWeight.SemiBold,maxLines=2,overflow=TextOverflow.Ellipsis)
@@ -186,12 +187,12 @@ fun openBrowser(context:android.content.Context,url:String) { CustomTabsIntent.B
     } }
 }
 
-@Composable private fun CanvasPreview(client:DoopClient,id:String?,modifier:Modifier) {
+@Composable private fun CanvasPreview(client:DoopClient,id:String?,fit:Boolean,modifier:Modifier) {
     val image by produceState<android.graphics.Bitmap?>(null,id,client) {
         if(id!=null) value=withContext(Dispatchers.IO) {runCatching {client.http.newCall(client.request("/i/$id.jpg?preview=")).execute().use { r -> if(r.isSuccessful) r.body?.byteStream()?.use {BitmapFactory.decodeStream(it,null,BitmapFactory.Options().apply {inSampleSize=2})} else null }}.getOrNull()}
     }
     Box(modifier.background(MaterialTheme.colorScheme.surfaceContainer),contentAlignment=Alignment.Center) {
-        image?.let {Image(it.asImageBitmap(),null,Modifier.fillMaxSize(),contentScale=ContentScale.Crop)} ?: Icon(DoopIcons.Layers,null,Modifier.size(40.dp),tint=MaterialTheme.colorScheme.outline)
+        image?.let {Image(it.asImageBitmap(),null,Modifier.fillMaxSize(),contentScale=if(fit) ContentScale.Fit else ContentScale.Crop)} ?: Icon(DoopIcons.Layers,null,Modifier.size(40.dp),tint=MaterialTheme.colorScheme.outline)
     }
 }
 

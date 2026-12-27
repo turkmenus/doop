@@ -3,10 +3,11 @@
    command, its name and its chord are written once. The canvas page lends
    the registry what only it holds (its modals and panels) as the host. */
 
-import type { PlainMessageKey } from '../i18n'
+import { t, type PlainMessageKey } from '../i18n'
 import { useStore } from '../store'
 import { currentMe, offersUpgrade } from '../me'
 import { openUpgrade } from '../upgrade'
+import { offersFeedback, openFeedback } from '../feedback'
 import { currentPageCanvas } from '../pages'
 import { readingOrder } from '../../../shared/frameOrder'
 import { redo, undo } from '../history'
@@ -16,20 +17,28 @@ import { duplicateFrames, hasFrameClip, pasteFramesOver, replaceFramesWithClip }
 import { hasElementClip, pasteLayer, replaceWithClip } from '../elementClipboard'
 import {
   deleteSelection,
+  linkedLayers,
   duplicateLayers,
   formatSelectionText,
   toggleLockSelection,
   toggleSelectionHidden,
 } from '../layerEdits'
-import { reorderSelection, selectAll } from '../selectionKeys'
+import { enterSelection, exitSelection, reorderSelection, selectAll } from '../selectionKeys'
+import { copyElementLink } from '../elementLink'
+import { copyElementPng, copyFramePng } from '../frameExport'
+import { getExportSettings } from '../exportSettings'
+import { trackPngCopy } from '../exportEvents'
+import { elementExportTarget, isElementLocked } from '../layers'
 import type { Chord } from './chords'
-import { IS_MAC, matchesChord } from './chords'
+import { IS_MAC, matchesChord, type KeyInput } from './chords'
 import {
   addAutoLayout,
   align,
   arrangeCount,
   canEdit,
+  canGroup,
   canPickColor,
+  canUngroup,
   copyProperties,
   distributeEdgesOf,
   distributeSpacingOf,
@@ -58,6 +67,7 @@ import {
   ungroupSelection,
 } from './edits'
 import { promptMakeComponent } from '../components'
+import { isDesktopShell } from '../shell'
 
 /** What the canvas page lends the registry: its own modals and panels. */
 export interface ActionHost {
@@ -67,7 +77,6 @@ export interface ActionHost {
   presenting: boolean
   /** ⌘. has something to hide here (the canvas, not the board) */
   hideUiActive: boolean
-  agentsOpen: boolean
   openPalette(): void
   openAgent(): void
   openShortcuts(): void
@@ -86,7 +95,6 @@ export interface ActionHost {
   duplicateCanvas(): void
   present(): void
   toggleHideUi(): void
-  toggleAgents(): void
 }
 
 let host: ActionHost | null = null
@@ -181,8 +189,50 @@ function duplicate(): boolean {
   return true
 }
 
+/** ⌘L: a link to the picked layer, else to the one selected frame. */
+function copyLink(): boolean {
+  const p = pickedLayers()
+  const selector = p?.selectors[p.selectors.length - 1]
+  if (p && selector) {
+    void copyElementLink(p.frame, { selector })
+    return true
+  }
+  const frames = selectedFrames()
+  const frame = frames.length === 1 ? frames[0] : undefined
+  if (!frame) return false
+  navigator.clipboard
+    .writeText(`${location.origin}/c/${frame.canvasId}?frame=${frame.id}`)
+    .then(() => store().pushNotice(t('stage.linkCopied')))
+    .catch(console.error)
+  return true
+}
+
+/** ⇧⌘C: the picked layer, else the one selected frame, as a PNG. */
+function copyAsPng(): boolean {
+  const { scale } = getExportSettings()
+  const p = pickedLayers()
+  const selector = p?.selectors[p.selectors.length - 1]
+  if (p && selector) {
+    trackPngCopy('element', 'shortcut')
+    void copyElementPng(p.frame, elementExportTarget(p.frame, selector), scale)
+    return true
+  }
+  const frames = selectedFrames()
+  const frame = frames.length === 1 ? frames[0] : undefined
+  if (!frame) return false
+  trackPngCopy('frame', 'shortcut')
+  void copyFramePng(frame, scale)
+  return true
+}
+
 const mod = (key: string, extra: Partial<Chord> = {}): Chord => ({ key, mod: true, ...extra })
 const code = (c: string, extra: Partial<Chord> = {}): Chord => ({ code: c, ...extra })
+
+/** ⌘N (Ctrl+N elsewhere): New canvas, in the desktop app. Its shell answers
+ *  the key on every page, the canvas included (desktop.ts), so the action
+ *  wears the chord as a hint only. A browser opens a window on ⌘N and never
+ *  shows the page the key, so there the action has no chord at all. */
+export const NEW_CANVAS_SHORTCUT: Chord = mod('n')
 
 export const ACTIONS: readonly CanvasAction[] = [
   /* ---- the way out, the palette's own line and the agent ---- */
@@ -218,6 +268,8 @@ export const ACTIONS: readonly CanvasAction[] = [
     label: 'actions.newCanvas',
     menu: 'file',
     section: 0,
+    keys: isDesktopShell() ? [NEW_CANVAS_SHORTCUT] : undefined,
+    hintOnly: true,
     enabled: () => !h()?.guest,
     run: () => h()?.newCanvas(),
   },
@@ -307,6 +359,24 @@ export const ACTIONS: readonly CanvasAction[] = [
     run: pasteReplace,
   },
   {
+    id: 'copy-link',
+    label: 'actions.copyLink',
+    menu: 'edit',
+    section: 1,
+    keys: [mod('l')],
+    enabled: () => !!pickedLayers() || selectedFrames().length === 1,
+    run: copyLink,
+  },
+  {
+    id: 'copy-as-png',
+    label: 'actions.copyAsPng',
+    menu: 'edit',
+    section: 1,
+    keys: [mod('c', { shift: true })],
+    enabled: () => !!pickedLayers() || selectedFrames().length === 1,
+    run: copyAsPng,
+  },
+  {
     id: 'duplicate',
     label: 'actions.duplicate',
     menu: 'edit',
@@ -390,6 +460,28 @@ export const ACTIONS: readonly CanvasAction[] = [
     },
   },
   {
+    /* ↩ and ⇧↩ stay the canvas page's own (they leave buttons and the Layers
+       tree alone); listed here so menus show them */
+    id: 'select-children',
+    label: 'actions.selectChildren',
+    menu: 'edit',
+    section: 5,
+    keys: [{ key: 'Enter' }],
+    hintOnly: true,
+    enabled: hasSelection,
+    run: enterSelection,
+  },
+  {
+    id: 'select-parent',
+    label: 'actions.selectParent',
+    menu: 'edit',
+    section: 5,
+    keys: [{ key: 'Enter', shift: true }],
+    hintOnly: true,
+    enabled: () => !!pickedLayers(),
+    run: exitSelection,
+  },
+  {
     id: 'select-inverse',
     label: 'actions.selectInverse',
     menu: 'edit',
@@ -416,6 +508,14 @@ export const ACTIONS: readonly CanvasAction[] = [
     keys: [{ key: 'r', shift: true }],
     checked: () => store().rulers,
     run: () => store().toggleRulers(),
+  },
+  {
+    id: 'print-guides',
+    label: 'actions.printGuides',
+    menu: 'view',
+    section: 0,
+    checked: () => store().viewOptions.printGuides,
+    run: () => store().toggleViewOption('printGuides'),
   },
   {
     id: 'pixel-grid',
@@ -477,8 +577,8 @@ export const ACTIONS: readonly CanvasAction[] = [
     menu: 'view',
     section: 1,
     enabled: () => !h()?.guest,
-    checked: () => !!h()?.agentsOpen,
-    run: () => h()?.toggleAgents(),
+    checked: () => store().agentsOpen,
+    run: () => store().setAgentsOpen(!store().agentsOpen),
   },
   {
     id: 'zoom-in',
@@ -590,7 +690,7 @@ export const ACTIONS: readonly CanvasAction[] = [
     run: () => groupSelection('frame'),
   },
   {
-    /* ⌘⌥K, Figma's key: the picked layer becomes a component's main */
+    /* ⌘⌥K, pen.dev's and Figma's key: the picked layer becomes a component's main */
     id: 'create-component',
     label: 'actions.createComponent',
     menu: 'object',
@@ -612,7 +712,7 @@ export const ACTIONS: readonly CanvasAction[] = [
     section: 0,
     keys: [mod('g')],
     edit: true,
-    enabled: hasInnerPick,
+    enabled: canGroup,
     run: () => groupSelection('group'),
   },
   {
@@ -622,7 +722,7 @@ export const ACTIONS: readonly CanvasAction[] = [
     section: 0,
     keys: [mod('g', { shift: true }), mod('Backspace')],
     edit: true,
-    enabled: hasInnerPick,
+    enabled: canUngroup,
     run: ungroupSelection,
   },
   {
@@ -1069,6 +1169,16 @@ export const ACTIONS: readonly CanvasAction[] = [
     run: () => h()?.contactSupport(),
   },
   {
+    /* a short note to the Doop team, where the server has an inbox for it */
+    id: 'feedback',
+    label: 'actions.sendFeedback',
+    menu: 'help',
+    section: 1,
+    enabled: () => !h()?.guest && offersFeedback(currentMe()),
+    hideWhenDisabled: true,
+    run: () => openFeedback(),
+  },
+  {
     /* the plans, from the editor's menu and the ⌘K palette */
     id: 'upgrade',
     label: 'actions.upgradeToPro',
@@ -1081,11 +1191,52 @@ export const ACTIONS: readonly CanvasAction[] = [
   },
 ]
 
+/** The action registered under `id`; throws for an id nobody registered,
+ *  so a menu naming a command that was renamed fails loudly. */
+export function actionById(id: string): CanvasAction {
+  const action = ACTIONS.find((a) => a.id === id)
+  if (!action) throw new Error(`No canvas action ${id}`)
+  return action
+}
+
+// Undo and document commands do not mutate the picked layer. Whole placements
+// can still be arranged as objects. Their contents are edited through inputs.
+const documentCommands = new Set(['undo', 'redo', 'find-replace', 'place-image', 'import'])
+const placementCommands = new Set([
+  'delete',
+  'duplicate',
+  'paste-over',
+  'paste-replace',
+  'bring-to-front',
+  'bring-forward',
+  'send-backward',
+  'send-to-back',
+  'toggle-hidden',
+  'toggle-locked',
+  'group',
+  'frame-selection',
+])
+
+function blockedLayerEdit(action: CanvasAction) {
+  if (!action.edit || documentCommands.has(action.id) || !store().canvas?.propertyWriter) return false
+  const pick = pickedLayers()
+  if (!pick) return false
+  const scope = linkedLayers(pick.frame, pick.selectors)
+  if (scope === 'internal') {
+    // A child locked by an older editor must be unlockable before reset or detach.
+    return action.id !== 'toggle-locked' || !pick.selectors.every((sel) => isElementLocked(pick.frame.html, sel, true))
+  }
+  // Arrange and rotate operate on frame fields for a standalone placement.
+  // Flip still changes the shape markup.
+  if (pick.standalone && (action.menu === 'arrange' || action.id.startsWith('rotate-'))) return false
+  return scope === 'root' && !placementCommands.has(action.id)
+}
+
 /** Whether the action can run now: the canvas is open and editable when it
  *  needs to be, and its own test passes. */
 export function isEnabled(action: CanvasAction): boolean {
   if (!host) return false
-  if (action.edit && !canEdit()) return false
+  if (action.edit && (!canEdit() || blockedLayerEdit(action))) return false
   return action.enabled ? action.enabled() : true
 }
 
@@ -1103,6 +1254,13 @@ export function takesKey(action: CanvasAction, typing: boolean): boolean {
   return !typing || !!action.keys?.some((chord) => chord.global)
 }
 
+/** The chord is one of the canvas's own, whether or not its action could
+ *  run now: an open menu still keeps such a chord from the browser (⌘D
+ *  bookmarking, ⌘K the search bar) while running nothing. */
+export function isCanvasChord(e: KeyInput, mac = IS_MAC): boolean {
+  return ACTIONS.some((action) => !action.hintOnly && action.keys?.some((chord) => matchesChord(e, chord, mac)))
+}
+
 type KeyEventLike = Pick<
   KeyboardEvent,
   'key' | 'code' | 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey' | 'repeat' | 'preventDefault'
@@ -1117,6 +1275,11 @@ export function dispatchActionKey(e: KeyEventLike, typing: boolean, mac = IS_MAC
   for (const action of ACTIONS) {
     if (action.hintOnly) continue
     if (!action.keys?.some((chord) => (!typing || chord.global) && matchesChord(e, chord, mac))) continue
+    if (blockedLayerEdit(action)) {
+      // Reserve the chord so a disabled duplicate cannot bookmark the page.
+      e.preventDefault()
+      return true
+    }
     if (!isEnabled(action)) continue
     /* a held key repeats only what is safe to repeat */
     if (e.repeat && !REPEATABLE.has(action.id)) {

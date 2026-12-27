@@ -1,3 +1,5 @@
+import { frameSyncMarker } from './storedText.ts'
+import { SYNC_PAGE_META } from './syncMarker.ts'
 import { env } from './env.ts'
 import type express from 'express'
 import { nanoid } from 'nanoid'
@@ -5,9 +7,14 @@ import { and, desc, eq, inArray, sql } from 'drizzle-orm'
 import { db } from './db/index.ts'
 import { syncEdges, syncKeys, syncLinks } from './db/schema.ts'
 import { store } from './store.ts'
+import { sourceHtml } from './frameCompose.ts'
+import { frameAssets } from './frameAssets.ts'
 import * as actions from './actions.ts'
+import { runImportWrite } from './canvasWrites.ts'
 import type { Frame } from '../shared/types.ts'
 import { MAX_FRAME_HTML_BYTES } from './limits.ts'
+import { placeInHead } from '../shared/htmlSlots.ts'
+import { rateLimiter } from './rateLimit.ts'
 
 /**
  * Design sync: a PostHog-style snippet (public/doop-sync.js) embedded in an
@@ -87,21 +94,8 @@ const SNAPSHOT_CSP = [
   'media-src data: blob: http: https:',
 ].join('; ')
 
-const SYNC_PAGE_META = 'doop-sync-page'
-
-/** Which key/page a synced frame belongs to: `<keyId>/<page>` or undefined.
- *  The marker carries the key's public id, never its secret — frame HTML is
- *  readable by everyone on the canvas. */
-export function syncFrameMarker(html: string): string | undefined {
-  const encoded = html.match(
-    new RegExp(`<meta\\s+name=["']${SYNC_PAGE_META}["']\\s+content=["']([^"']+)["']`, 'i'),
-  )?.[1]
-  if (!encoded) return undefined
-  try {
-    return decodeURIComponent(encoded)
-  } catch {
-    return undefined
-  }
+function syncFrameMarker(frame: Frame) {
+  return frameSyncMarker(frame)
 }
 
 const BANNED_TAGS = 'script|noscript|iframe|frame|frameset|object|embed|applet|portal|fencedframe'
@@ -137,9 +131,7 @@ export function wrapSnapshotHtml(html: string, marker: string, baseUrl: string |
     `<meta name="${SYNC_PAGE_META}" content="${encodeURIComponent(marker)}">` +
     `<meta http-equiv="Content-Security-Policy" content="${SNAPSHOT_CSP}">` +
     (baseUrl ? `<base href="${escapeAttr(baseUrl)}">` : '')
-  const headMatch = out.match(/<head[^>]*>/i)
-  if (headMatch) out = out.replace(headMatch[0], headMatch[0] + inject)
-  else out = inject + out
+  out = placeInHead(out, inject)
   if (!/^\s*<!doctype/i.test(out)) out = '<!doctype html>\n' + out
   return out
 }
@@ -158,17 +150,8 @@ const PAGE_MIN_INTERVAL_MS = env.SYNC_PAGE_INTERVAL_MS
  *  updating can return later as an opt-in. */
 const FREEZE_AFTER_MS = env.SYNC_FREEZE_MS
 
-const ingestHits = new Map<string, number[]>()
+const ingests = rateLimiter({ limit: INGESTS_PER_MIN, windowMs: 60_000 })
 const pageLastWrite = new Map<string, number>()
-
-function takeIngestSlot(keyId: string): boolean {
-  const now = Date.now()
-  const hits = (ingestHits.get(keyId) ?? []).filter((t) => now - t < 60_000)
-  if (hits.length >= INGESTS_PER_MIN) return false
-  hits.push(now)
-  ingestHits.set(keyId, hits)
-  return true
-}
 
 /** The snippet runs on a foreign origin, so every response must carry CORS.
  *  `*` is safe here: the secret is in the path, no cookies are involved. */
@@ -292,7 +275,7 @@ export async function handleIngest(req: express.Request, res: express.Response) 
   const html = typeof req.body?.html === 'string' ? req.body.html : ''
   if (!page) return res.status(400).json({ error: 'page (a rooted path) is required' })
 
-  if (!takeIngestSlot(key.id)) {
+  if (!ingests.take(key.id)) {
     res.set('Retry-After', '60')
     return res.status(429).json({ error: 'sync rate limit — slow down' })
   }
@@ -339,8 +322,8 @@ export async function handleIngest(req: express.Request, res: express.Response) 
     .where(eq(syncKeys.id, key.id))
     .catch((err: unknown) => console.error('[ingest] lastUsedAt write failed', err))
 
-  const mine = canvas.frames.filter((f) => syncFrameMarker(f.html)?.startsWith(`${key.id}/`))
-  const existing = mine.find((f) => syncFrameMarker(f.html) === marker)
+  const mine = canvas.frames.filter((f) => syncFrameMarker(f)?.startsWith(`${key.id}/`))
+  const existing = mine.find((f) => syncFrameMarker(f) === marker)
   if (existing) {
     if (Date.now() - existing.createdAt > FREEZE_AFTER_MS) {
       /* the header tells the snippet this screen is settled — it stops
@@ -348,7 +331,10 @@ export async function handleIngest(req: express.Request, res: express.Response) 
       res.set('X-Doop-Synced', '1')
       return res.json({ ok: true, frameId: existing.id, frozen: true })
     }
-    if (existing.html === wrapped) {
+    /* by source: what the canvas supplies to the frame (token values, under the older
+       storage form) is not the app's content */
+    const incoming = frameAssets(canvas.id, wrapped, existing.html)?.html ?? wrapped
+    if (sourceHtml(canvas.id, existing.html) === sourceHtml(canvas.id, incoming)) {
       /* content matches, but this capture may still carry fresher hotspots —
          e.g. the first upload from a snippet version that reports links */
       await saveLinks(key.id, page, links)
@@ -361,7 +347,13 @@ export async function handleIngest(req: express.Request, res: express.Response) 
     }
     pageLastWrite.set(marker, Date.now())
     /* geometry the user may have arranged stays; content and height track the app */
-    actions.updateFrame(existing.id, { html: wrapped, name: title.slice(0, 80), height }, actor)
+    await runImportWrite('design sync', canvas.id, {
+      type: 'write-frame',
+      uploaderId: key.createdBy,
+      frameId: existing.id,
+      patch: { html: wrapped, name: title.slice(0, 80), height },
+      actor,
+    })
     await saveLinks(key.id, page, links)
     return res.json({ ok: true, frameId: existing.id, updated: true })
   }
@@ -379,7 +371,12 @@ export async function handleIngest(req: express.Request, res: express.Response) 
     y = 120
   }
   pageLastWrite.set(marker, Date.now())
-  const frame = actions.createFrame(canvas.id, { name: title.slice(0, 80), x, y, width, height, html: wrapped }, actor)
+  const frame = await runImportWrite('design sync', canvas.id, {
+    type: 'create-frame',
+    uploaderId: key.createdBy,
+    input: { name: title.slice(0, 80), x, y, width, height, html: wrapped },
+    actor,
+  })
   if (!frame) return res.status(410).json({ error: 'canvas vanished mid-sync' })
   await saveLinks(key.id, page, links)
   res.json({ ok: true, frameId: frame.id, created: true })
@@ -412,7 +409,7 @@ export function describeSyncFlow(flow: { links: SyncFlowLink[]; edges: SyncFlowE
 
 /** Frames synced by a key, for the share modal's per-key screen count. */
 export function syncedFrameCount(canvas: { frames: Frame[] }, keyId: string): number {
-  return canvas.frames.filter((f) => syncFrameMarker(f.html)?.startsWith(`${keyId}/`)).length
+  return canvas.frames.filter((f) => syncFrameMarker(f)?.startsWith(`${keyId}/`)).length
 }
 
 export interface SyncFlowLink {
@@ -440,7 +437,7 @@ export async function getSyncFlow(canvas: {
 }): Promise<{ links: SyncFlowLink[]; edges: SyncFlowEdge[] }> {
   const frameByMarker = new Map<string, string>()
   for (const f of canvas.frames) {
-    const marker = syncFrameMarker(f.html)
+    const marker = syncFrameMarker(f)
     if (marker) frameByMarker.set(marker, f.id)
   }
   const keyIds = [...new Set([...frameByMarker.keys()].map((m) => m.slice(0, m.indexOf('/'))))].filter(Boolean)
