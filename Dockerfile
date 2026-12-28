@@ -28,7 +28,9 @@ RUN bun run build
 FROM oven/bun:1.4.5 AS deps
 WORKDIR /app
 COPY package.json bun.lock ./
-RUN bun install --frozen-lockfile --production
+# --omit=peer keeps optional dev/CLI peers (drizzle-kit, esbuild, vite, vitest, tsx)
+# out of the runtime image so no unused Go binaries or test toolchains ship to production.
+RUN bun install --frozen-lockfile --production --omit=peer
 
 # ---- runtime ----
 # Node, not bun: the server runs on Node, and puppeteer-core, PGlite and ws
